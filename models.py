@@ -11,6 +11,40 @@ except ImportError:                    # older releases shipped as libsql_experi
     import libsql_experimental as libsql
 
 
+# libsql surfaces SQLite constraint / RAISE(ABORT, ...) failures as
+# libsql.IntegrityError, libsql.Error, or ValueError depending on binding version.
+DB_CONSTRAINT_ERRORS = tuple(
+    t for t in (
+        getattr(libsql, "IntegrityError", None),
+        getattr(libsql, "Error", None),
+        ValueError,
+    )
+    if isinstance(t, type)
+)
+
+
+def _is_constraint_error(exc: BaseException) -> bool:
+    """Return True if exc represents a SQLite/libsql constraint or trigger failure."""
+    integrity_err = getattr(libsql, "IntegrityError", None)
+    if isinstance(integrity_err, type) and isinstance(exc, integrity_err):
+        return True
+    if not isinstance(exc, DB_CONSTRAINT_ERRORS):
+        return False
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "constraint",
+            "unique",
+            "foreign key",
+            "check",
+            "not null",
+            "abort",
+            "overlaps",
+        )
+    )
+
+
 def _try_get_db_config(cfg) -> dict:
     accepted_acronyms = ['db', 'database']
 
@@ -540,7 +574,7 @@ class ParticipantDB(Database):
     """
 
     def join(self, user_id, competition_id):
-        """Raises sqlite3.IntegrityError if already joined."""
+        """Raises a DB_CONSTRAINT_ERRORS exception if already joined."""
         return self.insert(user_id=user_id, competition_id=competition_id)
 
     def leave(self, user_id, competition_id):
