@@ -572,6 +572,41 @@ class CompetitionDB(Database):
     """
 
     @staticmethod
+    def normalize_deadline(deadline) -> str:
+        """Normalize 'YYYY-MM-DD' or date to 'YYYY-MM-DD 23:59:59' UTC string."""
+        if isinstance(deadline, date):
+            return f"{deadline.isoformat()} 23:59:59"
+        if not isinstance(deadline, str):
+            raise ValueError(f"Invalid registration_deadline: {deadline!r}")
+        clean = deadline.strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean):
+            return f"{clean} 23:59:59"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", clean):
+            return clean
+        raise ValueError(
+            f"registration_deadline must be 'YYYY-MM-DD' or "
+            f"'YYYY-MM-DD HH:MM:SS', got {deadline!r}"
+        )
+
+    def create(self, title: str, category: str, registration_deadline,
+               organizer: str = "Penyelenggara Nasional",
+               description: str = "", created_by=None,
+               is_open: int = 1, min_team_size: int = 2,
+               team_size_range: int = 0):
+        """Create a competition after normalizing registration_deadline."""
+        return self.insert(
+            title=title.strip(),
+            category=category.strip(),
+            organizer=(organizer or "Penyelenggara Nasional").strip(),
+            description=(description or "").strip(),
+            created_by=created_by,
+            registration_deadline=self.normalize_deadline(registration_deadline),
+            is_open=int(bool(is_open)),
+            min_team_size=int(min_team_size),
+            team_size_range=int(team_size_range),
+        )
+
+    @staticmethod
     def max_team_size(comp) -> int:
         """
         Return the largest allowed team size for a competition.
@@ -747,6 +782,14 @@ class ParticipantDB(Database):
 # --------------------------------------------------------------------------
 class SkillDB(Database):
     table_name = "skills"
+    LEVEL_LABELS = {
+        1: "Pemula",
+        2: "Menengah",
+        3: "Mahir",
+        4: "Expert",
+    }
+    LABEL_TO_LEVEL = {label.lower(): level for level, label in LEVEL_LABELS.items()}
+
     schema = """
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id     INTEGER NOT NULL
@@ -757,15 +800,38 @@ class SkillDB(Database):
         UNIQUE (user_id, skill_name)
     """
 
+    @classmethod
+    def level_to_label(cls, level: int) -> str:
+        """Convert proficiency integer (1..4) to its Indonesian label."""
+        if isinstance(level, bool) or not isinstance(level, int) or level not in cls.LEVEL_LABELS:
+            raise ValueError(f"Proficiency level must be 1..4, got {level!r}")
+        return cls.LEVEL_LABELS[level]
+
+    @classmethod
+    def label_to_level(cls, value) -> int:
+        """Convert proficiency label or integer (1..4) to an integer 1..4."""
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value in cls.LEVEL_LABELS:
+                return value
+            raise ValueError(f"Proficiency level must be 1..4, got {value!r}")
+        if isinstance(value, str):
+            key = value.strip().lower()
+            if key in cls.LABEL_TO_LEVEL:
+                return cls.LABEL_TO_LEVEL[key]
+            if key.isdigit() and int(key) in cls.LEVEL_LABELS:
+                return int(key)
+        raise ValueError(f"Unknown proficiency level or label: {value!r}")
+
     def set_skill(self, user_id, skill_name, proficiency):
-        """Add the skill, or update its level if the user already has it."""
+        """Add the skill, or update its level (1..4 or label) if it exists."""
+        level = self.label_to_level(proficiency)
         with self._connect() as conn:
             conn.execute("""
                 INSERT INTO skills (user_id, skill_name, proficiency)
                 VALUES (?, ?, ?)
                 ON CONFLICT(user_id, skill_name)
                 DO UPDATE SET proficiency = excluded.proficiency
-            """, (user_id, skill_name.strip(), proficiency))
+            """, (user_id, skill_name.strip(), level))
 
     def for_user(self, user_id):
         """
@@ -855,19 +921,14 @@ class TimeAvailabilityDB(Database):
         """,
     )
  
-    # Use add_slot() instead of insert() when dealing with AvailabilityDB
-    def add_slot(self, user_id, weekday, start_time, end_time):
-        day = int(_coerce_weekday(weekday))
-        start, end = _validate_slot(start_time, end_time)
- 
+    def _merge_and_insert_slot(self, user_id, day: int, start: str, end: str):
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")   # take the write lock before reading
             touching = conn.execute("""
                 SELECT id, start_time, end_time FROM availabilities
                 WHERE user_id = ? AND weekday = ?
                   AND start_time <= ? AND end_time >= ?
             """, (user_id, day, end, start)).fetchall()
- 
+
             if touching:
                 start = min([start] + [r["start_time"] for r in touching])
                 end = max([end] + [r["end_time"] for r in touching])
@@ -876,7 +937,7 @@ class TimeAvailabilityDB(Database):
                     f"DELETE FROM availabilities WHERE id IN ({marks})",
                     [r["id"] for r in touching],
                 )
- 
+
             cur = conn.execute(
                 "INSERT INTO availabilities "
                 "(user_id, weekday, start_time, end_time) VALUES (?, ?, ?, ?)",
@@ -884,6 +945,23 @@ class TimeAvailabilityDB(Database):
             )
             return {"id": cur.lastrowid, "user_id": user_id, "weekday": day,
                     "start_time": start, "end_time": end}
+
+    # Use add_slot() instead of insert() when dealing with AvailabilityDB
+    def add_slot(self, user_id, weekday, start_time, end_time):
+        """
+        Insert a weekly slot, merging touching/overlapping slots.
+        Retries once on DB_CONSTRAINT_ERRORS if a concurrent insert trips the
+        overlap trigger between the read and insert.
+        """
+        day = int(_coerce_weekday(weekday))
+        start, end = _validate_slot(start_time, end_time)
+
+        try:
+            return self._merge_and_insert_slot(user_id, day, start, end)
+        except DB_CONSTRAINT_ERRORS as exc:
+            if not _is_constraint_error(exc):
+                raise
+            return self._merge_and_insert_slot(user_id, day, start, end)
  
     def clear_user(self, user_id):
         with self._connect() as conn:
@@ -1044,19 +1122,47 @@ class TeamMemberDB(Database):
     # participant_id is UNIQUE: a participant (user in ONE competition)
     # can only be in one team.
 
+    @staticmethod
+    def _fetch_team_and_check_cap(conn, team_id):
+        team = conn.execute("""
+            SELECT t.competition_id, t.max_size_override,
+                   c.min_team_size, c.team_size_range
+            FROM teams t JOIN competitions c ON c.id = t.competition_id
+            WHERE t.id = ?
+        """, (team_id,)).fetchone()
+        if team is None:
+            raise ValueError("Team not found")
+
+        cap = (
+            team["max_size_override"]
+            if team["max_size_override"] is not None
+            else team["min_team_size"] + team["team_size_range"]
+        )
+        size = conn.execute(
+            "SELECT COUNT(*) AS n FROM team_members WHERE team_id = ?",
+            (team_id,),
+        ).fetchone()["n"]
+        if size >= cap:
+            raise ValueError("Team is full")
+        return team
+
+    @staticmethod
+    def _insert_member_row(conn, team_id, participant_id, role):
+        conn.execute(
+            "INSERT INTO team_members (team_id, participant_id, role) "
+            "VALUES (?, ?, ?)", (team_id, participant_id, role))
+        conn.execute(
+            "UPDATE participants SET is_in_team = 1 WHERE id = ?",
+            (participant_id,))
+
     def add_member(self, team_id, participant_id, role="member"):
         """
         Adds the member and flags participants.is_in_team in ONE transaction.
+        Enforces teams.max_size_override or competition max_team_size.
         Raises ValueError if the team is full or the competitions differ.
         """
         with self._connect() as conn:
-            team = conn.execute("""
-                SELECT t.competition_id, c.min_team_size, c.team_size_range
-                FROM teams t JOIN competitions c ON c.id = t.competition_id
-                WHERE t.id = ?
-            """, (team_id,)).fetchone()
-            if team is None:
-                raise ValueError("Team not found")
+            team = self._fetch_team_and_check_cap(conn, team_id)
 
             part = conn.execute(
                 "SELECT competition_id FROM participants WHERE id = ?",
@@ -1065,19 +1171,26 @@ class TeamMemberDB(Database):
             if part is None or part["competition_id"] != team["competition_id"]:
                 raise ValueError("Participant is not in this team's competition")
 
-            size = conn.execute(
-                "SELECT COUNT(*) AS n FROM team_members WHERE team_id = ?",
-                (team_id,),
-            ).fetchone()["n"]
-            if size >= team["min_team_size"] + team["team_size_range"]:
-                raise ValueError("Team is full")
+            self._insert_member_row(conn, team_id, participant_id, role)
+
+    def add_user(self, team_id, user_id, role="member"):
+        """
+        Atomically ensure a participants row exists (INSERT OR IGNORE),
+        enforce team capacity, add to team_members, and set is_in_team = 1.
+        """
+        with self._connect() as conn:
+            team = self._fetch_team_and_check_cap(conn, team_id)
+            comp_id = team["competition_id"]
 
             conn.execute(
-                "INSERT INTO team_members (team_id, participant_id, role) "
-                "VALUES (?, ?, ?)", (team_id, participant_id, role))
-            conn.execute(
-                "UPDATE participants SET is_in_team = 1 WHERE id = ?",
-                (participant_id,))
+                "INSERT OR IGNORE INTO participants (user_id, competition_id) "
+                "VALUES (?, ?)", (user_id, comp_id))
+            part = conn.execute(
+                "SELECT id FROM participants WHERE user_id = ? AND competition_id = ?",
+                (user_id, comp_id),
+            ).fetchone()
+            self._insert_member_row(conn, team_id, part["id"], role)
+            return part["id"]
 
     def remove_member(self, participant_id):
         with self._connect() as conn:
