@@ -26,7 +26,8 @@ st.session_state.setdefault("selected_comp", "Semua Kompetisi")
 st.session_state.setdefault("user_profile", {
     "name": "", "major": "", "year": 2026, "campus": "",
     "role": "Software / Fullstack Developer", "skills": [], "skill_levels": {},
-    "level": "Menengah", "availability": "", "availability_slots": [],
+    "level": "Menengah", "vibe_pref": "Fleksibel",
+    "availability": "", "availability_slots": [],
     "contact": "", "portfolio": "", "photo": ""
 })
 SEED_COMPETITIONS = [
@@ -36,6 +37,7 @@ SEED_COMPETITIONS = [
         "organizer": "Puspresnas Kemendikbudristek",
         "deadline": "2026-12-18",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["Software / Fullstack Developer", "UI/UX Designer", "Product & Pitcher"],
         "required_skills": ["Python", "Frontend/Web", "Backend", "UI/UX"],
     },
@@ -45,6 +47,7 @@ SEED_COMPETITIONS = [
         "organizer": "Fasilkom Universitas Indonesia",
         "deadline": "2026-12-10",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["Data / ML Engineer", "Business Analyst", "Backend Developer"],
         "required_skills": ["Python", "Machine Learning", "Business Analysis"],
     },
@@ -54,6 +57,7 @@ SEED_COMPETITIONS = [
         "organizer": "HMIF Institut Teknologi Bandung",
         "deadline": "2027-01-14",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["Frontend Developer", "Backend Developer", "Product & Pitcher"],
         "required_skills": ["Frontend/Web", "Backend", "Pitching"],
     },
@@ -63,6 +67,7 @@ SEED_COMPETITIONS = [
         "organizer": "DTETI Universitas Gadjah Mada",
         "deadline": "2027-01-22",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["UI/UX Designer", "Frontend Developer", "Product & Pitcher"],
         "required_skills": ["UI/UX", "Frontend/Web", "Public Speaking", "Pitching"],
     },
@@ -72,6 +77,7 @@ SEED_COMPETITIONS = [
         "organizer": "FEB Universitas Indonesia",
         "deadline": "2026-12-28",
         "team_size": 3,
+        "vibe_policy": "No-AI / Manual Only",
         "roles_needed": ["Business Analyst", "Product & Pitcher"],
         "required_skills": ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
     },
@@ -81,6 +87,7 @@ SEED_COMPETITIONS = [
         "organizer": "Filkom Universitas Brawijaya",
         "deadline": "2027-02-05",
         "team_size": 3,
+        "vibe_policy": "No-AI / Manual Only",
         "roles_needed": ["Backend Developer", "Software / Fullstack Developer"],
         "required_skills": ["Python", "Backend", "Cyber Security"],
     },
@@ -106,6 +113,7 @@ def load_initial_competitions() -> list:
                     "organizer": str(row.get("organizer", "Universitas / Nasional")).strip(),
                     "deadline": str(row.get("deadline") or row.get("registration_deadline") or "2026-12-31")[:10],
                     "team_size": int(row.get("team_size") or row.get("min_team_size") or 3),
+                    "vibe_policy": str(row.get("vibe_policy", "Boleh Vibe Coding")).strip() or "Boleh Vibe Coding",
                     "roles_needed": [x.strip() for x in r_raw.split(";") if x.strip()] if r_raw and r_raw != "nan" else [ROLE_OPTS[0], ROLE_OPTS[3]],
                     "required_skills": [x.strip() for x in s_raw.split(";") if x.strip()] if s_raw and s_raw != "nan" else ["Python", "UI/UX"],
                 })
@@ -161,6 +169,8 @@ ROLE_OPTS = ["Software / Fullstack Developer", "Frontend Developer", "Backend De
 CAT_OPTS = ["Hackathon", "Business Case", "UI/UX Design", "Data Science", "Competitive Programming"]
 LEVEL_OPTS = ["Pemula", "Menengah", "Mahir"]
 LEVEL_WEIGHTS = {"Pemula": 0.6, "Menengah": 0.8, "Mahir": 1.0}
+VIBE_USER_OPTS = ["Boleh Vibe Coding (AI-Assisted)", "No-AI / Coding Manual", "Fleksibel"]
+VIBE_COMP_OPTS = ["Boleh Vibe Coding", "No-AI / Manual Only"]
 TIME_SLOT_OPTS = [
     "Senin–Jumat Sore (15:00–18:00)",
     "Senin–Jumat Malam (18:00–22:00)",
@@ -240,6 +250,25 @@ def badges(items: list, muted: bool = False) -> str:
     """Render a list of strings as structured rectangular tag spans."""
     cls = "rect-tag subtle" if muted else "rect-tag"
     return "".join(f'<span class="{cls}">{esc(str(s))}</span>' for s in items)
+
+
+def vibe_badge(policy: str) -> str:
+    """Render a distinct status tag indicating Vibe Coding / AI usage preference or rule."""
+    txt = (policy or "Fleksibel").strip()
+    low = txt.lower()
+    if "no-ai" in low or "manual" in low:
+        return (
+            f'<span style="display:inline-block;background:rgba(180,83,60,0.22);color:#F7C9BE;'
+            f'border:1px solid rgba(224,122,95,0.45);padding:3px 9px;border-radius:5px;'
+            f'font-size:11px;font-weight:700;white-space:nowrap;">{esc(txt)}</span>'
+        )
+    if "boleh" in low or "vibe" in low:
+        return (
+            f'<span style="display:inline-block;background:rgba(107,154,104,0.20);color:#CDEBC8;'
+            f'border:1px solid rgba(138,196,134,0.45);padding:3px 9px;border-radius:5px;'
+            f'font-size:11px;font-weight:700;white-space:nowrap;">{esc(txt)}</span>'
+        )
+    return f'<span class="rect-tag subtle" style="margin:0;white-space:nowrap;">AI: {esc(txt)}</span>'
 
 
 def skill_level_badges(skills: list, skill_levels: dict | None = None, default_level: str = "Menengah") -> str:
@@ -1435,8 +1464,9 @@ elif curr_view == "signup":
                     acc_key = reg_email.strip().lower()
                     new_prof = {
                         "name": reg_name.strip(), "major": "", "year": 2026, "campus": reg_campus.strip(),
-                        "role": "Software / Fullstack Developer", "skills": [],
-                        "level": "Menengah", "availability": "", "contact": "", "portfolio": "", "photo": ""
+                        "role": "Software / Fullstack Developer", "skills": [], "skill_levels": {},
+                        "level": "Menengah", "vibe_pref": "Fleksibel",
+                        "availability": "", "availability_slots": [], "contact": "", "portfolio": "", "photo": ""
                     }
                     st.session_state.accounts[acc_key] = {
                         "name": reg_name.strip(),
@@ -1519,8 +1549,9 @@ else:
                     <div style="display:flex;align-items:center;gap:16px;min-width:0;">
                         {hero_avatar}
                         <div style="min-width:0;">
-                            <div style="margin-bottom:5px;">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;">
                                 <span class="rect-tag" style="margin:0;">{esc(prof.get('role', 'Kolaborator'))}</span>
+                                {vibe_badge(prof.get('vibe_pref', 'Fleksibel'))}
                             </div>
                             <div style="font-size:22px;font-weight:800;letter-spacing:-0.025em;color:#fff;line-height:1.2;">{esc(disp_name)}</div>
                             <div style="font-size:13px;color:var(--muted);margin-top:3px;">{esc(disp_affil)}</div>
@@ -1552,6 +1583,12 @@ else:
                 c_maj, c_yr = st.columns([1.4, 0.8], gap="small")
                 major = c_maj.text_input("Program Studi", value=prof["major"], placeholder="Ilmu Komputer")
                 year = c_yr.number_input("Angkatan", 2015, 2030, prof["year"])
+                curr_vibe = prof.get("vibe_pref", "Fleksibel")
+                vibe_pref = st.selectbox(
+                    "Preferensi Vibe Coding / AI *",
+                    VIBE_USER_OPTS,
+                    index=VIBE_USER_OPTS.index(curr_vibe) if curr_vibe in VIBE_USER_OPTS else 2,
+                )
             with col_r:
                 skills = st.multiselect("Pilih Keahlian Utama *", SKILL_OPTS, default=prof["skills"])
                 valid_default_slots = [s for s in curr_slots if s in TIME_SLOT_OPTS]
@@ -1601,6 +1638,7 @@ else:
                         "skills": skills,
                         "skill_levels": new_skill_levels,
                         "level": dominant_lvl,
+                        "vibe_pref": vibe_pref,
                         "availability": avail_str,
                         "availability_slots": avail_slots,
                         "contact": contact.strip(),
@@ -1643,10 +1681,11 @@ else:
             </div>
         """)
 
-        c1, c2, c3 = st.columns([2.2, 1, 1], gap="small")
+        c1, c2, c3, c4 = st.columns([1.8, 1, 1.05, 0.9], gap="small")
         q = c1.text_input("Cari", placeholder="Cari nama kompetisi, penyelenggara, peran, atau skill...", label_visibility="collapsed").strip().lower()
         cat_f = c2.selectbox("Kategori", ["Semua Kategori", *CAT_OPTS], label_visibility="collapsed")
-        sort_f = c3.selectbox("Urutan", ["Deadline Terdekat", "Nama (A-Z)", "Terbaru"], label_visibility="collapsed")
+        vibe_f = c3.selectbox("Kebijakan AI", ["Semua Kebijakan AI", *VIBE_COMP_OPTS], label_visibility="collapsed")
+        sort_f = c4.selectbox("Urutan", ["Deadline Terdekat", "Nama (A-Z)", "Terbaru"], label_visibility="collapsed")
 
         with st.expander("+ Tambah Kompetisi Baru (Auto-Detect Kategori, Peran, & Skill)"):
             html("""
@@ -1660,9 +1699,11 @@ else:
             cat_in = f2.selectbox("Kategori Bidang", CAT_OPTS, index=CAT_OPTS.index(auto_cat))
             team_size_in = f3.number_input("Ukuran Tim (Orang)", 2, 8, 3)
 
-            f4, f5 = st.columns(2, gap="small")
+            f4, f5, f6_v = st.columns([1.2, 0.9, 1], gap="small")
             org_in = f4.text_input("Penyelenggara", key="new_comp_org", placeholder="Contoh: Universitas / Kementerian / Institusi")
             ddl_in = f5.date_input("Batas Pendaftaran", key="new_comp_ddl")
+            default_vibe_idx = 1 if auto_cat == "Competitive Programming" else 0
+            vibe_in = f6_v.selectbox("Kebijakan Vibe Coding / AI", VIBE_COMP_OPTS, index=default_vibe_idx)
 
             f6, f7 = st.columns(2, gap="small")
             roles_req = f6.multiselect(
@@ -1688,6 +1729,7 @@ else:
                         "organizer": org_in.strip() or "Penyelenggara Nasional",
                         "deadline": str(ddl_in),
                         "team_size": team_size_in,
+                        "vibe_policy": vibe_in,
                         "roles_needed": final_roles,
                         "required_skills": final_skills,
                     })
@@ -1699,6 +1741,7 @@ else:
         filtered = [
             c for c in comps
             if (cat_f == "Semua Kategori" or c["category"] == cat_f)
+            and (vibe_f == "Semua Kebijakan AI" or c.get("vibe_policy", "Boleh Vibe Coding") == vibe_f)
             and (
                 not q
                 or q in c["title"].lower()
@@ -1739,8 +1782,11 @@ else:
                             html(f"""
                                 <div class="comp-banner-wrap">
                                     <div class="comp-banner-bg" style="background-image:linear-gradient(180deg, rgba(10,8,7,.32) 0%, rgba(18,15,13,.96) 100%), url('{photo_bg}');"></div>
-                                    <span class="rect-tag" style="position:relative;z-index:1;margin:0;backdrop-filter:blur(8px);">{esc(comp['category'])}</span>
-                                    <span style="position:relative;z-index:1;font-size:11.5px;color:#fff;font-weight:700;background:rgba(10,8,7,0.68);border:1px solid var(--border);padding:4px 10px;border-radius:6px;backdrop-filter:blur(8px);">
+                                    <div style="position:relative;z-index:1;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                        <span class="rect-tag" style="margin:0;backdrop-filter:blur(8px);">{esc(comp['category'])}</span>
+                                        {vibe_badge(comp.get('vibe_policy', 'Boleh Vibe Coding'))}
+                                    </div>
+                                    <span style="position:relative;z-index:1;font-size:11.5px;color:#fff;font-weight:700;background:rgba(10,8,7,0.68);border:1px solid var(--border);padding:4px 10px;border-radius:6px;backdrop-filter:blur(8px);white-space:nowrap;">
                                         Tim {t_size} Orang &nbsp;·&nbsp; Tenggat {esc(comp['deadline'])}
                                     </span>
                                 </div>
@@ -1776,6 +1822,7 @@ else:
                 "skills": ["Python", "Machine Learning", "Backend"],
                 "skill_levels": {"Python": "Mahir", "Machine Learning": "Mahir", "Backend": "Menengah"},
                 "level": "Mahir",
+                "vibe_pref": "Boleh Vibe Coding (AI-Assisted)",
                 "availability": "Senin–Jumat Malam (18:00–22:00), Sabtu–Minggu Sore–Malam (15:00–22:00)",
                 "availability_slots": ["Senin–Jumat Malam (18:00–22:00)", "Sabtu–Minggu Sore–Malam (15:00–22:00)"],
                 "contact": "https://wa.me/628121000001",
@@ -1789,6 +1836,7 @@ else:
                 "skills": ["UI/UX", "Frontend/Web", "Pitching"],
                 "skill_levels": {"UI/UX": "Mahir", "Frontend/Web": "Menengah", "Pitching": "Mahir"},
                 "level": "Mahir",
+                "vibe_pref": "Fleksibel",
                 "availability": "Fleksibel Setiap Hari",
                 "availability_slots": ["Fleksibel Setiap Hari"],
                 "contact": "https://wa.me/628121000002",
@@ -1802,6 +1850,7 @@ else:
                 "skills": ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
                 "skill_levels": {"Business Analysis": "Mahir", "Finance": "Mahir", "Public Speaking": "Menengah", "Pitching": "Mahir"},
                 "level": "Mahir",
+                "vibe_pref": "No-AI / Coding Manual",
                 "availability": "Sabtu–Minggu Pagi–Siang (09:00–15:00), Sabtu–Minggu Sore–Malam (15:00–22:00)",
                 "availability_slots": ["Sabtu–Minggu Pagi–Siang (09:00–15:00)", "Sabtu–Minggu Sore–Malam (15:00–22:00)"],
                 "contact": "https://wa.me/628121000003",
@@ -1815,6 +1864,7 @@ else:
                 "skills": ["Python", "Backend", "Cyber Security"],
                 "skill_levels": {"Python": "Mahir", "Backend": "Mahir", "Cyber Security": "Menengah"},
                 "level": "Menengah",
+                "vibe_pref": "No-AI / Coding Manual",
                 "availability": "Senin–Jumat Malam (18:00–22:00)",
                 "availability_slots": ["Senin–Jumat Malam (18:00–22:00)"],
                 "contact": "https://wa.me/628121000004",
@@ -1828,6 +1878,7 @@ else:
                 "skills": ["Frontend/Web", "UI/UX", "Python"],
                 "skill_levels": {"Frontend/Web": "Mahir", "UI/UX": "Menengah", "Python": "Pemula"},
                 "level": "Menengah",
+                "vibe_pref": "Boleh Vibe Coding (AI-Assisted)",
                 "availability": "Senin–Jumat Sore (15:00–18:00), Senin–Jumat Malam (18:00–22:00)",
                 "availability_slots": ["Senin–Jumat Sore (15:00–18:00)", "Senin–Jumat Malam (18:00–22:00)"],
                 "contact": "https://wa.me/628121000005",
@@ -1841,6 +1892,7 @@ else:
                 "skills": ["Business Analysis", "Public Speaking", "Pitching", "UI/UX"],
                 "skill_levels": {"Business Analysis": "Menengah", "Public Speaking": "Mahir", "Pitching": "Mahir", "UI/UX": "Menengah"},
                 "level": "Mahir",
+                "vibe_pref": "Fleksibel",
                 "availability": "Senin–Jumat Malam (18:00–22:00), Sabtu–Minggu Pagi–Siang (09:00–15:00)",
                 "availability_slots": ["Senin–Jumat Malam (18:00–22:00)", "Sabtu–Minggu Pagi–Siang (09:00–15:00)"],
                 "contact": "https://wa.me/628121000006",
@@ -1870,21 +1922,23 @@ else:
             </div>
         """)
 
-        c1, c2, c3 = st.columns([2.2, 1, 1], gap="small")
+        c1, c2, c3, c4 = st.columns([1.7, 1.1, 0.95, 1.05], gap="small")
         q_cand = c1.text_input("Cari Kandidat", placeholder="Cari nama, universitas, atau keahlian rekan...", label_visibility="collapsed").strip().lower()
         sel_title = c2.selectbox("Target Kompetisi", comp_titles, index=comp_titles.index(st.session_state.selected_comp), label_visibility="collapsed")
         st.session_state.selected_comp = sel_title
         role_filter = c3.selectbox("Filter Peran", ["Semua Peran", *ROLE_OPTS], label_visibility="collapsed")
+        vibe_cand_filter = c4.selectbox("Filter Vibe Coding", ["Semua Gaya Kerja", *VIBE_USER_OPTS], label_visibility="collapsed")
 
         active_comp = next((c for c in comps if c["title"] == sel_title), None)
         user_circ_avatar = avatar(prof.get("name", ""), size=36, photo_url=prof.get("photo", ""))
         html(f"""
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:12px 18px;margin-top:8px;margin-bottom:16px;background:rgba(18,14,12,0.78);backdrop-filter:blur(22px);border:1px solid var(--border);border-radius:12px;">
-                <div style="display:flex;align-items:center;gap:12px;">
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
                     {user_circ_avatar}
                     <div style="font-size:13px;color:var(--ink);">
                         Target: <b style="color:#fff">{esc(sel_title)}</b> &nbsp;·&nbsp; Peranmu: <b style="color:var(--brown-light)">{esc(prof.get('role', 'Belum diatur'))}</b>
                     </div>
+                    {vibe_badge(prof.get('vibe_pref', 'Fleksibel'))}
                 </div>
                 <div style="font-size:11.5px;font-weight:700;color:var(--brown-light);background:var(--brown-soft);border:1px solid var(--border-strong);padding:5px 12px;border-radius:6px;">
                     Rumus: 0.50 × Skill + 0.30 × Role + 0.20 × Time
@@ -1896,7 +1950,9 @@ else:
         for c in candidates:
             if role_filter != "Semua Peran" and c.get("role") and c.get("role") != role_filter:
                 continue
-            haystack = f"{c['name']} {c['campus']} {c['major']} {' '.join(c['skills'])}".lower()
+            if vibe_cand_filter != "Semua Gaya Kerja" and c.get("vibe_pref", "Fleksibel") != vibe_cand_filter:
+                continue
+            haystack = f"{c['name']} {c['campus']} {c['major']} {' '.join(c['skills'])} {c.get('vibe_pref', '')}".lower()
             if q_cand and q_cand not in haystack:
                 continue
             breakdown = compute_match_breakdown(prof, c, active_comp)
@@ -1935,7 +1991,7 @@ else:
                                         <div style="min-width:0;flex:1;">
                                             <div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:nowrap;overflow:hidden;">
                                                 <span class="rect-tag" style="margin:0;white-space:nowrap;">{esc(c_role)}</span>
-                                                <span class="rect-tag subtle" style="margin:0;white-space:nowrap;">{esc(fit_reason)}</span>
+                                                {vibe_badge(c.get('vibe_pref', 'Fleksibel'))}
                                             </div>
                                             <div style="font-size:20px;font-weight:800;letter-spacing:-0.025em;color:#fff;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{esc(c['name'])}</div>
                                             <div style="font-size:12.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{esc(c.get('major') or 'Mahasiswa')} · {esc(c.get('campus') or 'Universitas')}</div>
