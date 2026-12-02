@@ -557,11 +557,13 @@ class CompetitionDB(Database):
     table_name = "competitions"
     schema = """
         id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-        name                  TEXT NOT NULL UNIQUE,
+        title                 TEXT NOT NULL UNIQUE,
+        category              TEXT NOT NULL,
+        organizer             TEXT NOT NULL DEFAULT 'Penyelenggara Nasional',
         description           TEXT NOT NULL DEFAULT '',
         created_by            INTEGER REFERENCES users(id) ON DELETE SET NULL,
         created_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        registration_deadline TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        registration_deadline TEXT NOT NULL,
         is_open               INTEGER NOT NULL DEFAULT 1,
         min_team_size         INTEGER NOT NULL DEFAULT 2
                               CHECK (min_team_size >= 2),
@@ -610,6 +612,75 @@ class CompetitionDB(Database):
 
     def close(self, competition_id):
         return self.set(competition_id, "is_open", 0)
+
+
+# --------------------------------------------------------------------------
+# competition_roles & competition_skills  (normalized child tables)
+# --------------------------------------------------------------------------
+class CompetitionRoleDB(Database):
+    table_name = "competition_roles"
+    schema = """
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        competition_id INTEGER NOT NULL
+                       REFERENCES competitions(id) ON DELETE CASCADE,
+        role_name      TEXT NOT NULL,
+        UNIQUE (competition_id, role_name)
+    """
+
+    def add_role(self, competition_id, role_name: str):
+        clean = role_name.strip()
+        if not clean:
+            raise ValueError("role_name cannot be empty")
+        return self.insert(competition_id=competition_id, role_name=clean)
+
+    def list_for_competition(self, competition_id):
+        return self.find(competition_id=competition_id)
+
+    def remove_role(self, competition_id, role_name: str):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM competition_roles "
+                "WHERE competition_id = ? AND role_name = ?",
+                (competition_id, role_name.strip()),
+            )
+            return cur.rowcount > 0
+
+
+class CompetitionSkillDB(Database):
+    table_name = "competition_skills"
+    schema = """
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        competition_id  INTEGER NOT NULL
+                        REFERENCES competitions(id) ON DELETE CASCADE,
+        skill_name      TEXT NOT NULL COLLATE NOCASE,
+        min_proficiency INTEGER NOT NULL DEFAULT 1
+                        CHECK (min_proficiency BETWEEN 1 AND 4),
+        UNIQUE (competition_id, skill_name)
+    """
+
+    def set_skill(self, competition_id, skill_name: str, min_proficiency: int = 1):
+        clean = skill_name.strip()
+        if not clean:
+            raise ValueError("skill_name cannot be empty")
+        with self._connect() as conn:
+            conn.execute("""
+                INSERT INTO competition_skills (competition_id, skill_name, min_proficiency)
+                VALUES (?, ?, ?)
+                ON CONFLICT(competition_id, skill_name) DO UPDATE SET
+                    min_proficiency = excluded.min_proficiency
+            """, (competition_id, clean, int(min_proficiency)))
+
+    def list_for_competition(self, competition_id):
+        return self.find(competition_id=competition_id)
+
+    def remove_skill(self, competition_id, skill_name: str):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM competition_skills "
+                "WHERE competition_id = ? AND skill_name = ?",
+                (competition_id, skill_name.strip()),
+            )
+            return cur.rowcount > 0
 
 
 # --------------------------------------------------------------------------
@@ -887,19 +958,73 @@ class TimeAvailabilityDB(Database):
 class TeamDB(Database):
     table_name = "teams"
     schema = """
-        id             INTEGER PRIMARY KEY AUTOINCREMENT,
-        competition_id INTEGER NOT NULL
-                       REFERENCES competitions(id) ON DELETE CASCADE,
-        name           TEXT NOT NULL,
-        created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        competition_id    INTEGER NOT NULL
+                          REFERENCES competitions(id) ON DELETE CASCADE,
+        name              TEXT NOT NULL,
+        created_by        INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        contact           TEXT,
+        max_size_override INTEGER,
+        created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         UNIQUE (competition_id, name)
     """
 
-    def create(self, competition_id, name):
-        return self.insert(competition_id=competition_id, name=name.strip())
+    def create(self, competition_id, name, created_by=None,
+               contact=None, max_size_override=None):
+        return self.insert(
+            competition_id=competition_id,
+            name=name.strip(),
+            created_by=created_by,
+            contact=(contact or "").strip() or None,
+            max_size_override=max_size_override,
+        )
 
     def for_competition(self, competition_id):
         return self.find(competition_id=competition_id)
+
+
+# --------------------------------------------------------------------------
+# team_roles_needed  (open roles per team)
+# --------------------------------------------------------------------------
+class TeamRoleDB(Database):
+    table_name = "team_roles_needed"
+    schema = """
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        team_id   INTEGER NOT NULL
+                  REFERENCES teams(id) ON DELETE CASCADE,
+        role_name TEXT NOT NULL,
+        is_filled INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (team_id, role_name)
+    """
+
+    def add_role(self, team_id, role_name: str):
+        clean = role_name.strip()
+        if not clean:
+            raise ValueError("role_name cannot be empty")
+        return self.insert(team_id=team_id, role_name=clean)
+
+    def mark_filled(self, team_id, role_name: str, is_filled: bool = True):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE team_roles_needed SET is_filled = ? "
+                "WHERE team_id = ? AND role_name = ?",
+                (1 if is_filled else 0, team_id, role_name.strip()),
+            )
+            return cur.rowcount > 0
+
+    def list_for_team(self, team_id, only_open: bool = False):
+        if only_open:
+            return self.find(team_id=team_id, is_filled=0)
+        return self.find(team_id=team_id)
+
+    def remove_role(self, team_id, role_name: str):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM team_roles_needed "
+                "WHERE team_id = ? AND role_name = ?",
+                (team_id, role_name.strip()),
+            )
+            return cur.rowcount > 0
 
 
 # --------------------------------------------------------------------------
@@ -1003,13 +1128,16 @@ def init_all(cfg) -> dict:
             return init_all(load_settings())
     """
     dbs = {
-        "users":        UserDB(cfg, auto_init=False),
-        "competitions": CompetitionDB(cfg, auto_init=False),
-        "participants": ParticipantDB(cfg, auto_init=False),
-        "skills":       SkillDB(cfg, auto_init=False),
-        "availability": TimeAvailabilityDB(cfg, auto_init=False),
-        "teams":        TeamDB(cfg, auto_init=False),
-        "team_members": TeamMemberDB(cfg, auto_init=False),
+        "users":              UserDB(cfg, auto_init=False),
+        "competitions":       CompetitionDB(cfg, auto_init=False),
+        "competition_roles":  CompetitionRoleDB(cfg, auto_init=False),
+        "competition_skills": CompetitionSkillDB(cfg, auto_init=False),
+        "participants":       ParticipantDB(cfg, auto_init=False),
+        "skills":             SkillDB(cfg, auto_init=False),
+        "availability":       TimeAvailabilityDB(cfg, auto_init=False),
+        "teams":              TeamDB(cfg, auto_init=False),
+        "team_roles":         TeamRoleDB(cfg, auto_init=False),
+        "team_members":       TeamMemberDB(cfg, auto_init=False),
     }
 
     statements = [stmt for db in dbs.values() for stmt in db.ddl_statements()]
@@ -1052,7 +1180,10 @@ if __name__ == "__main__":
         "ada@example.com", "secret123", display_name="Ada", username="ada"
     )
     cid = dbs["competitions"].insert(
-        name="Hack Night", registration_deadline="2099-01-01 00:00:00")
+        title="Hack Night",
+        category="Hackathon",
+        registration_deadline="2099-01-01 00:00:00",
+    )
     pid = dbs["participants"].join(uid, cid)
     dbs["skills"].set_skill(uid, "python", 3)
     dbs["availability"].add_slot(uid, 0, "18:00", "21:00")
