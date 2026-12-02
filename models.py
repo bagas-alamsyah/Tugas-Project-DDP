@@ -5,6 +5,8 @@ from datetime import date
 from enum import IntEnum
 from pathlib import Path
 
+import bcrypt
+
 try:                                   # official package name
     import libsql
 except ImportError:                    # older releases shipped as libsql_experimental
@@ -461,35 +463,88 @@ class Database:
 class UserDB(Database):
     table_name = "users"
     schema = """
-        id            INTEGER PRIMARY KEY AUTOINCREMENT,
-        username      TEXT NOT NULL UNIQUE,
-        display_name  TEXT NOT NULL DEFAULT '',
-        email         TEXT UNIQUE,
-        whatsapp      TEXT UNIQUE,
-        affiliation   TEXT,
-        is_active     INTEGER NOT NULL DEFAULT 1,
-        is_admin      INTEGER NOT NULL DEFAULT 0,
-        created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+        email                TEXT NOT NULL UNIQUE,
+        username             TEXT UNIQUE,
+        password_hash        TEXT NOT NULL,
+        display_name         TEXT NOT NULL DEFAULT '',
+        affiliation          TEXT,
+        major                TEXT,
+        year                 INTEGER NOT NULL DEFAULT 2026,
+        role                 TEXT,
+        experience_level     TEXT NOT NULL DEFAULT 'Menengah',
+        availability_summary TEXT,
+        contact              TEXT,
+        whatsapp             TEXT UNIQUE,
+        portfolio            TEXT,
+        photo                TEXT,
+        is_active            INTEGER NOT NULL DEFAULT 1,
+        is_admin             INTEGER NOT NULL DEFAULT 0,
+        created_at           TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     """
-    # Columns added after first release go here, e.g.:
-    # required_columns = {
-    #     "salt":    ("BLOB", ""),
-    #     "pw_hash": ("BLOB", ""),
-    # }
 
-    def register(self, username, display_name="", email=None,
-                 whatsapp=None, affiliation=None):
-        # Store NULL, not '', for optional UNIQUE columns
-        return self.insert(
-            username=username.strip(),
-            display_name=display_name.strip() or username.strip(),
-            email=(email or "").strip() or None,
-            whatsapp=(whatsapp or "").strip() or None,
-            affiliation=(affiliation or "").strip() or None,
-        )
+    @staticmethod
+    def hash_password(plain_password: str) -> str:
+        """Hash a password with bcrypt after validating non-empty and <= 72 UTF-8 bytes."""
+        if not isinstance(plain_password, str) or not plain_password:
+            raise ValueError("Password cannot be empty")
+        pw_bytes = plain_password.encode("utf-8")
+        if len(pw_bytes) > 72:
+            raise ValueError("Password cannot exceed 72 UTF-8 bytes")
+        return bcrypt.hashpw(pw_bytes, bcrypt.gensalt()).decode("utf-8")
 
-    def get_by_username(self, username):
-        return self.find_one(username=username.strip())
+    def register(self, email: str, password: str, display_name: str = "",
+                 affiliation: str | None = None, username: str | None = None,
+                 **profile_fields):
+        """Normalize email, hash password with bcrypt, and insert user + profile atomically."""
+        norm_email = (email or "").strip().lower()
+        if not norm_email or "@" not in norm_email:
+            raise ValueError(f"Invalid email address: {email!r}")
+
+        norm_username = (username or "").strip() or norm_email.split("@", 1)[0]
+        password_hash = self.hash_password(password)
+
+        # Store NULL, not '', for optional UNIQUE / nullable profile columns.
+        fields = {
+            "email": norm_email,
+            "username": norm_username,
+            "password_hash": password_hash,
+            "display_name": (display_name or "").strip() or norm_username,
+            "affiliation": (affiliation or "").strip() or None,
+        }
+        for key, value in profile_fields.items():
+            if isinstance(value, str):
+                cleaned = value.strip()
+                fields[key] = cleaned if cleaned else None
+            else:
+                fields[key] = value
+
+        return self.insert(**fields)
+
+    def get_by_email(self, email: str):
+        norm = (email or "").strip().lower()
+        return self.find_one(email=norm) if norm else None
+
+    def get_by_username(self, username: str):
+        clean = (username or "").strip()
+        return self.find_one(username=clean) if clean else None
+
+    def verify_password(self, email: str, plain_password: str) -> dict | None:
+        """Return user dict if email exists and password matches, else None."""
+        if not isinstance(plain_password, str) or not plain_password:
+            return None
+        pw_bytes = plain_password.encode("utf-8")
+        if len(pw_bytes) > 72:
+            return None
+        user = self.get_by_email(email)
+        if not user:
+            return None
+        stored_hash = user.get("password_hash") or ""
+        if not stored_hash:
+            return None
+        if bcrypt.checkpw(pw_bytes, stored_hash.encode("utf-8")):
+            return user
+        return None
 
     def deactivate(self, user_id):
         return self.set(user_id, "is_active", 0)
@@ -993,7 +1048,9 @@ if __name__ == "__main__":
     demo_cfg = {"database": {"path": "data/demo_test.db"}}
     dbs = init_all(demo_cfg)
 
-    uid = dbs["users"].register("ada", "Ada", email="ada@example.com")
+    uid = dbs["users"].register(
+        "ada@example.com", "secret123", display_name="Ada", username="ada"
+    )
     cid = dbs["competitions"].insert(
         name="Hack Night", registration_deadline="2099-01-01 00:00:00")
     pid = dbs["participants"].join(uid, cid)
