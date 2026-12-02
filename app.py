@@ -1583,12 +1583,6 @@ else:
                 c_maj, c_yr = st.columns([1.4, 0.8], gap="small")
                 major = c_maj.text_input("Program Studi", value=prof["major"], placeholder="Ilmu Komputer")
                 year = c_yr.number_input("Angkatan", 2015, 2030, prof["year"])
-                curr_vibe = prof.get("vibe_pref", "Fleksibel")
-                vibe_pref = st.selectbox(
-                    "Preferensi Vibe Coding / AI *",
-                    VIBE_USER_OPTS,
-                    index=VIBE_USER_OPTS.index(curr_vibe) if curr_vibe in VIBE_USER_OPTS else 2,
-                )
             with col_r:
                 skills = st.multiselect("Pilih Keahlian Utama *", SKILL_OPTS, default=prof["skills"])
                 valid_default_slots = [s for s in curr_slots if s in TIME_SLOT_OPTS]
@@ -1597,10 +1591,15 @@ else:
                     TIME_SLOT_OPTS,
                     default=valid_default_slots or [TIME_SLOT_OPTS[1], TIME_SLOT_OPTS[3]],
                 )
+                curr_vibe = prof.get("vibe_pref", "Fleksibel")
+                vibe_pref = st.selectbox(
+                    "Preferensi Vibe Coding / AI *",
+                    VIBE_USER_OPTS,
+                    index=VIBE_USER_OPTS.index(curr_vibe) if curr_vibe in VIBE_USER_OPTS else 2,
+                )
                 c_wa, c_pf = st.columns(2, gap="small")
-                contact = c_wa.text_input("Kontak WhatsApp / LinkedIn", value=prof.get("contact", ""), placeholder="wa.me/62812...")
-                portfolio = c_pf.text_input("Portofolio / GitHub (Opsional)", value=prof["portfolio"], placeholder="github.com/username")
-                uploaded_photo = st.file_uploader("Foto Profil (Opsional, PNG/JPG)", type=["png", "jpg", "jpeg", "webp"])
+                contact = c_wa.text_input("WhatsApp / LinkedIn", value=prof.get("contact", ""), placeholder="wa.me/62812...")
+                portfolio = c_pf.text_input("Portofolio / GitHub", value=prof["portfolio"], placeholder="github.com/username")
 
             new_skill_levels = {}
             if skills:
@@ -1615,6 +1614,8 @@ else:
                             index=LEVEL_OPTS.index(prev_lvl) if prev_lvl in LEVEL_OPTS else 1,
                             key=f"sk_lvl_{sk}",
                         )
+
+            uploaded_photo = st.file_uploader("Foto Profil (Opsional, PNG/JPG/WEBP)", type=["png", "jpg", "jpeg", "webp"])
 
             st.write("")
             if st.button("Simpan Perubahan Profil", key="save_profile_btn", width="stretch", type="primary"):
