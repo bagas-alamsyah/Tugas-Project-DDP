@@ -1,10 +1,15 @@
-import sqlite3 as sql
-from contextlib import contextmanager
-from pathlib import Path
-
+import os
 import re
+from contextlib import contextmanager
 from datetime import date
 from enum import IntEnum
+from pathlib import Path
+
+try:                                   # official package name
+    import libsql
+except ImportError:                    # older releases shipped as libsql_experimental
+    import libsql_experimental as libsql
+
 
 def _try_get_db_config(cfg) -> dict:
     accepted_acronyms = ['db', 'database']
@@ -18,6 +23,38 @@ def _try_get_db_config(cfg) -> dict:
                 return result
 
     return {}
+
+
+def _resolve_connection(db_cfg: dict) -> dict:
+    """
+    Turn the [database] config into connection settings.
+
+    Accepted keys (all optional, but at least one of url / path is required):
+        url         : "libsql://<db>.turso.io" (remote), or "file:data/dev.db" (local)
+        auth_token  : Turso token. Falls back to env TURSO_AUTH_TOKEN.
+        path        : local file. Alone -> plain local database (legacy behaviour).
+                      Together with a remote url -> embedded replica that syncs to Turso.
+
+    Returns {"target", "sync_url", "auth_token", "is_replica", "is_local"}.
+    """
+    url = (db_cfg.get("url") or "").strip()
+    path = (db_cfg.get("path") or "").strip()
+    token = db_cfg.get("auth_token") or os.environ.get("TURSO_AUTH_TOKEN")
+
+    if url.startswith("file:"):                      # local file, no Turso involved
+        return {"target": url[len("file:"):], "sync_url": None,
+                "auth_token": None, "is_replica": False, "is_local": True}
+    if url and path:                                 # embedded replica
+        return {"target": path, "sync_url": url,
+                "auth_token": token, "is_replica": True, "is_local": True}
+    if url:                                          # remote only
+        return {"target": url, "sync_url": None,
+                "auth_token": token, "is_replica": False, "is_local": False}
+    if path:                                         # local only
+        return {"target": path, "sync_url": None,
+                "auth_token": None, "is_replica": False, "is_local": True}
+    raise AssertionError(
+        "Database config needs 'url' (Turso or file:...) and/or 'path'.")
 
 
 class ColumnExistError(Exception):
@@ -126,6 +163,65 @@ def _intersect(a, b):
     return out
 
 # --------------------------------------------------------------------------
+# libsql adapters
+# libsql returns plain tuples (no sqlite3.Row). These thin wrappers turn rows
+# into dicts so every subclass keeps using r["col"] and dict(r) unchanged.
+# --------------------------------------------------------------------------
+class _Cursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def fetchone(self):
+        return Database._fetchone(self._raw)
+
+    def fetchall(self):
+        return Database._fetchall(self._raw)
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+    @property
+    def lastrowid(self):
+        return self._raw.lastrowid
+
+    @property
+    def rowcount(self):
+        return self._raw.rowcount
+
+
+class _Connection:
+    _READ_VERBS = ("SELECT", "PRAGMA", "EXPLAIN")
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.wrote = False          # True once anything other than a read ran
+
+    def execute(self, sql, params=()):
+        verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        if verb not in self._READ_VERBS:
+            self.wrote = True
+        return _Cursor(self._raw.execute(sql, params))
+
+    def executescript(self, script):
+        self.wrote = True
+        self._raw.executescript(script)
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def sync(self):
+        self._raw.sync()
+
+    def close(self):
+        close = getattr(self._raw, "close", None)
+        if close:
+            close()
+
+
+# --------------------------------------------------------------------------
 # Base class
 # --------------------------------------------------------------------------
 class Database:
@@ -135,36 +231,72 @@ class Database:
     Subclasses define:
         table_name       : str
         schema           : the body of CREATE TABLE (columns + constraints)
+        triggers         : tuple of CREATE TRIGGER statements for this table
         required_columns : {name: (type, constraints)} added later with
                            ALTER TABLE. Use for columns added AFTER release.
                            (ALTER cannot add UNIQUE or non-constant defaults.)
+
+    Construction:
+        UserDB(cfg)                    creates its own table (handy in tests)
+        UserDB(cfg, auto_init=False)   skips DDL; init_all() creates every
+                                       table in one batch instead.
     """
     table_name = None
     schema = "id INTEGER PRIMARY KEY AUTOINCREMENT"
+    triggers = ()
     required_columns = {}
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, auto_init: bool = True):
         self.cfg = _try_get_db_config(cfg)
         assert self.cfg, "Cannot find database configuration."
-        self.path = self.cfg["path"]
+        self._conn_cfg = _resolve_connection(self.cfg)
+        self.path = self._conn_cfg["target"]          # kept for compatibility
 
         if not (self.table_name and self.table_name.isidentifier()):
             raise ValueError(f"Invalid table name: {self.table_name}")
 
         self.columns = []
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
-        self._sync_columns()
+        if self._conn_cfg["is_local"]:
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        if auto_init:
+            self._init_db()
+            self._sync_columns()
+
+    # ---- row helpers -----------------------------------------------------
+    @staticmethod
+    def _fetchone(cur):
+        """Next row of a raw libsql cursor as a dict, or None."""
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return dict(zip([c[0] for c in cur.description], row))
+
+    @staticmethod
+    def _fetchall(cur):
+        """All remaining rows of a raw libsql cursor as a list of dicts."""
+        names = [c[0] for c in cur.description] if cur.description else []
+        return [dict(zip(names, r)) for r in cur.fetchall()]
 
     # ---- connection ------------------------------------------------------
+    def _open_raw(self):
+        c = self._conn_cfg
+        kwargs = {}
+        if c["auth_token"]:
+            kwargs["auth_token"] = c["auth_token"]
+        if c["sync_url"]:
+            kwargs["sync_url"] = c["sync_url"]
+        return libsql.connect(c["target"], **kwargs)
+
     @contextmanager
     def _connect(self):
-        conn = sql.connect(self.path)
-        conn.row_factory = sql.Row
-        conn.execute("PRAGMA foreign_keys = ON")
+        conn = _Connection(self._open_raw())
         try:
+            conn.execute("PRAGMA foreign_keys = ON")
             yield conn
             conn.commit()
+            # Embedded replica: push local writes to Turso after they commit.
+            if self._conn_cfg["is_replica"] and conn.wrote:
+                conn.sync()
         except Exception:
             conn.rollback()
             raise
@@ -172,12 +304,18 @@ class Database:
             conn.close()
 
     # ---- schema ----------------------------------------------------------
+    @classmethod
+    def ddl_statements(cls):
+        """CREATE TABLE plus this table's triggers, ready to run."""
+        return [f"CREATE TABLE IF NOT EXISTS {cls.table_name} ({cls.schema})",
+                *cls.triggers]
+
     def _init_db(self):
+        # No journal_mode pragma: WAL is a local-file concept and has no
+        # meaning for Turso.
         with self._connect() as conn:
-            conn.execute("PRAGMA journal_mode = WAL")  # persistent, set once
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {self.table_name} ({self.schema})"
-            )
+            for stmt in self.ddl_statements():
+                conn.execute(stmt)
 
     def _get_columns(self):
         with self._connect() as conn:
@@ -207,6 +345,8 @@ class Database:
                 self.new_column(name, typ, cons)
 
     def _check_columns(self, names):
+        if not self.columns:            # lazy: filled on first use after init_all
+            self._get_columns()
         bad = set(names) - set(self.columns)
         if bad:
             raise ValueError(f"Unknown columns for {self.table_name}: {bad}")
@@ -527,7 +667,7 @@ class TimeAvailabilityDB(Database):
  
     # Reject rows that overlap or touch another row of the same (user, weekday).
     # add_slot() deletes those rows first, so it never trips this.
-    _TRIGGERS = (
+    triggers = (
         """
         CREATE TRIGGER IF NOT EXISTS availabilities_no_overlap_ins
         BEFORE INSERT ON availabilities
@@ -555,12 +695,6 @@ class TimeAvailabilityDB(Database):
         """,
     )
  
-    def _init_db(self):
-        super()._init_db()
-        with self._connect() as conn:
-            for trigger in self._TRIGGERS:
-                conn.execute(trigger)
-
     # Use add_slot() instead of insert() when dealing with AvailabilityDB
     def add_slot(self, user_id, weekday, start_time, end_time):
         day = int(_coerce_weekday(weekday))
@@ -772,27 +906,50 @@ class TeamMemberDB(Database):
 def init_all(cfg) -> dict:
     """
     Parents first, children after (foreign keys point at the parents).
+    Builds every table object without touching the database, then creates all
+    tables and triggers in ONE connection / ONE script.
 
         @st.cache_resource
         def get_dbs():
             return init_all(load_settings())
     """
-    users = UserDB(cfg)
-    competitions = CompetitionDB(cfg)
-    participants = ParticipantDB(cfg)
-    skills = SkillDB(cfg)
-    availability = TimeAvailabilityDB(cfg)
-    teams = TeamDB(cfg)
-    team_members = TeamMemberDB(cfg)
-    return {
-        "users": users,
-        "competitions": competitions,
-        "participants": participants,
-        "skills": skills,
-        "availability": availability,
-        "teams": teams,
-        "team_members": team_members,
+    dbs = {
+        "users":        UserDB(cfg, auto_init=False),
+        "competitions": CompetitionDB(cfg, auto_init=False),
+        "participants": ParticipantDB(cfg, auto_init=False),
+        "skills":       SkillDB(cfg, auto_init=False),
+        "availability": TimeAvailabilityDB(cfg, auto_init=False),
+        "teams":        TeamDB(cfg, auto_init=False),
+        "team_members": TeamMemberDB(cfg, auto_init=False),
     }
+
+    statements = [stmt for db in dbs.values() for stmt in db.ddl_statements()]
+    script = ";\n".join(s.strip().rstrip(";") for s in statements) + ";"
+
+    first = next(iter(dbs.values()))
+    with first._connect() as conn:          # one batch; sync() runs once on exit
+        conn.executescript(script)
+
+    for db in dbs.values():                 # no-op unless required_columns is set
+        if db.required_columns:
+            db._sync_columns()
+    return dbs
+
+
+def reset_all(cfg, allow_reset: bool = False) -> dict:
+    """
+    DEV/TEST ONLY: drop every table, then rebuild with init_all().
+    Refuses to run unless allow_reset=True, so it can't wipe data by accident.
+    """
+    if not allow_reset:
+        raise RuntimeError(
+            "reset_all() drops all tables; pass allow_reset=True to confirm.")
+    dbs = init_all(cfg)
+    first = next(iter(dbs.values()))
+    with first._connect() as conn:
+        for db in reversed(list(dbs.values())):      # children before parents
+            conn.execute(f"DROP TABLE IF EXISTS {db.table_name}")
+    return init_all(cfg)
 
 
 # TODO(@hariszidan-ui): build the data
