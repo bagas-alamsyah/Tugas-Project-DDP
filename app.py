@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 import tomllib
 from matching import compute_match_breakdown, compute_match_score
+from models import init_all
 
 BASE_DIR = Path(__file__).parent
 with open(BASE_DIR / "settings.toml", "rb") as f:
@@ -17,6 +18,40 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+_REMOTE_DB_SCHEMES = ("libsql://", "https://", "http://", "wss://", "ws://")
+
+
+@st.cache_resource(show_spinner=False)
+def get_dbs() -> dict:
+    """Initialize and cache DB table handlers using st.secrets with settings.toml fallback."""
+    db_section = dict(cfg.get("db") or cfg.get("database") or {})
+
+    try:
+        secret_db = st.secrets.get("db") or st.secrets.get("database")
+        if secret_db:
+            db_section.update(dict(secret_db))
+        elif "TURSO_DATABASE_URL" in st.secrets:
+            db_section["path"] = st.secrets["TURSO_DATABASE_URL"]
+            if "TURSO_AUTH_TOKEN" in st.secrets:
+                db_section["auth_token"] = st.secrets["TURSO_AUTH_TOKEN"]
+    except Exception:
+        pass
+
+    if "path" not in db_section and "url" in db_section:
+        db_section["path"] = db_section["url"]
+
+    raw_path = str(db_section.get("path") or "app.db").strip()
+    if not raw_path.startswith(_REMOTE_DB_SCHEMES):
+        p = Path(raw_path)
+        if not p.is_absolute():
+            raw_path = str(BASE_DIR / p)
+    db_section["path"] = raw_path
+
+    return init_all({"db": db_section})
+
+
+dbs = get_dbs()
 
 # 1. State Initialization (tanpa data dummy bawaan)
 st.session_state.setdefault("view", "landing")  # "landing" | "login" | "signup" | "app"
