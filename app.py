@@ -1,10 +1,12 @@
 import base64
 from html import escape as esc
+import inspect
 from pathlib import Path
 import pandas as pd
 import streamlit as st
 import tomllib
 from matching import compute_match_breakdown, compute_match_score
+from models import init_all
 
 BASE_DIR = Path(__file__).parent
 with open(BASE_DIR / "settings.toml", "rb") as f:
@@ -17,16 +19,52 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+_REMOTE_DB_SCHEMES = ("libsql://", "https://", "http://", "wss://", "ws://")
+
+
+@st.cache_resource(show_spinner=False)
+def get_dbs() -> dict:
+    """Initialize and cache DB table handlers using st.secrets with settings.toml fallback."""
+    db_section = dict(cfg.get("db") or cfg.get("database") or {})
+
+    try:
+        secret_db = st.secrets.get("db") or st.secrets.get("database")
+        if secret_db:
+            db_section.update(dict(secret_db))
+        elif "TURSO_DATABASE_URL" in st.secrets:
+            db_section["path"] = st.secrets["TURSO_DATABASE_URL"]
+            if "TURSO_AUTH_TOKEN" in st.secrets:
+                db_section["auth_token"] = st.secrets["TURSO_AUTH_TOKEN"]
+    except Exception:
+        pass
+
+    if "path" not in db_section and "url" in db_section:
+        db_section["path"] = db_section["url"]
+
+    raw_path = str(db_section.get("path") or "app.db").strip()
+    if not raw_path.startswith(_REMOTE_DB_SCHEMES):
+        p = Path(raw_path)
+        if not p.is_absolute():
+            raw_path = str(BASE_DIR / p)
+    db_section["path"] = raw_path
+
+    return init_all({"db": db_section})
+
+
+dbs = get_dbs()
+
 # 1. State Initialization (tanpa data dummy bawaan)
 st.session_state.setdefault("view", "landing")  # "landing" | "login" | "signup" | "app"
 st.session_state.setdefault("accounts", {})
 st.session_state.setdefault("current_account", "")
 st.session_state.setdefault("active_page", "Profil")
 st.session_state.setdefault("selected_comp", "Semua Kompetisi")
+st.session_state.setdefault("team_target_comp", "")
 st.session_state.setdefault("user_profile", {
     "name": "", "major": "", "year": 2026, "campus": "",
     "role": "Software / Fullstack Developer", "skills": [], "skill_levels": {},
-    "level": "Menengah", "availability": "", "availability_slots": [],
+    "level": "Menengah", "vibe_pref": "Fleksibel",
+    "availability": "", "availability_slots": [],
     "contact": "", "portfolio": "", "photo": ""
 })
 SEED_COMPETITIONS = [
@@ -36,6 +74,7 @@ SEED_COMPETITIONS = [
         "organizer": "Puspresnas Kemendikbudristek",
         "deadline": "2026-12-18",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["Software / Fullstack Developer", "UI/UX Designer", "Product & Pitcher"],
         "required_skills": ["Python", "Frontend/Web", "Backend", "UI/UX"],
     },
@@ -45,6 +84,7 @@ SEED_COMPETITIONS = [
         "organizer": "Fasilkom Universitas Indonesia",
         "deadline": "2026-12-10",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["Data / ML Engineer", "Business Analyst", "Backend Developer"],
         "required_skills": ["Python", "Machine Learning", "Business Analysis"],
     },
@@ -54,6 +94,7 @@ SEED_COMPETITIONS = [
         "organizer": "HMIF Institut Teknologi Bandung",
         "deadline": "2027-01-14",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["Frontend Developer", "Backend Developer", "Product & Pitcher"],
         "required_skills": ["Frontend/Web", "Backend", "Pitching"],
     },
@@ -63,6 +104,7 @@ SEED_COMPETITIONS = [
         "organizer": "DTETI Universitas Gadjah Mada",
         "deadline": "2027-01-22",
         "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
         "roles_needed": ["UI/UX Designer", "Frontend Developer", "Product & Pitcher"],
         "required_skills": ["UI/UX", "Frontend/Web", "Public Speaking", "Pitching"],
     },
@@ -72,6 +114,7 @@ SEED_COMPETITIONS = [
         "organizer": "FEB Universitas Indonesia",
         "deadline": "2026-12-28",
         "team_size": 3,
+        "vibe_policy": "No-AI / Manual Only",
         "roles_needed": ["Business Analyst", "Product & Pitcher"],
         "required_skills": ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
     },
@@ -81,6 +124,7 @@ SEED_COMPETITIONS = [
         "organizer": "Filkom Universitas Brawijaya",
         "deadline": "2027-02-05",
         "team_size": 3,
+        "vibe_policy": "No-AI / Manual Only",
         "roles_needed": ["Backend Developer", "Software / Fullstack Developer"],
         "required_skills": ["Python", "Backend", "Cyber Security"],
     },
@@ -106,6 +150,7 @@ def load_initial_competitions() -> list:
                     "organizer": str(row.get("organizer", "Universitas / Nasional")).strip(),
                     "deadline": str(row.get("deadline") or row.get("registration_deadline") or "2026-12-31")[:10],
                     "team_size": int(row.get("team_size") or row.get("min_team_size") or 3),
+                    "vibe_policy": str(row.get("vibe_policy", "Boleh Vibe Coding")).strip() or "Boleh Vibe Coding",
                     "roles_needed": [x.strip() for x in r_raw.split(";") if x.strip()] if r_raw and r_raw != "nan" else [ROLE_OPTS[0], ROLE_OPTS[3]],
                     "required_skills": [x.strip() for x in s_raw.split(";") if x.strip()] if s_raw and s_raw != "nan" else ["Python", "UI/UX"],
                 })
@@ -116,6 +161,22 @@ def load_initial_competitions() -> list:
         if sc["title"].lower() not in existing_titles:
             loaded.append(dict(sc))
     return loaded
+
+
+def find_existing_competition(query: str, comps: list) -> dict | None:
+    """Return matching existing competition if query matches or closely overlaps an existing title."""
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    for c in comps:
+        if c["title"].strip().lower() == q:
+            return c
+    if len(q) >= 3:
+        for c in comps:
+            t_low = c["title"].strip().lower()
+            if q in t_low or t_low in q:
+                return c
+    return None
 
 
 def auto_detect_comp_specs(title_text: str) -> tuple[str, list, list]:
@@ -161,6 +222,8 @@ ROLE_OPTS = ["Software / Fullstack Developer", "Frontend Developer", "Backend De
 CAT_OPTS = ["Hackathon", "Business Case", "UI/UX Design", "Data Science", "Competitive Programming"]
 LEVEL_OPTS = ["Pemula", "Menengah", "Mahir"]
 LEVEL_WEIGHTS = {"Pemula": 0.6, "Menengah": 0.8, "Mahir": 1.0}
+VIBE_USER_OPTS = ["Boleh Vibe Coding (AI-Assisted)", "No-AI / Coding Manual", "Fleksibel"]
+VIBE_COMP_OPTS = ["Boleh Vibe Coding", "No-AI / Manual Only"]
 TIME_SLOT_OPTS = [
     "Senin–Jumat Sore (15:00–18:00)",
     "Senin–Jumat Malam (18:00–22:00)",
@@ -240,6 +303,25 @@ def badges(items: list, muted: bool = False) -> str:
     """Render a list of strings as structured rectangular tag spans."""
     cls = "rect-tag subtle" if muted else "rect-tag"
     return "".join(f'<span class="{cls}">{esc(str(s))}</span>' for s in items)
+
+
+def vibe_badge(policy: str) -> str:
+    """Render a distinct status tag indicating Vibe Coding / AI usage preference or rule."""
+    txt = (policy or "Fleksibel").strip()
+    low = txt.lower()
+    if "no-ai" in low or "manual" in low:
+        return (
+            f'<span style="display:inline-block;background:rgba(180,83,60,0.22);color:#F7C9BE;'
+            f'border:1px solid rgba(224,122,95,0.45);padding:3px 9px;border-radius:5px;'
+            f'font-size:11px;font-weight:700;white-space:nowrap;">{esc(txt)}</span>'
+        )
+    if "boleh" in low or "vibe" in low:
+        return (
+            f'<span style="display:inline-block;background:rgba(107,154,104,0.20);color:#CDEBC8;'
+            f'border:1px solid rgba(138,196,134,0.45);padding:3px 9px;border-radius:5px;'
+            f'font-size:11px;font-weight:700;white-space:nowrap;">{esc(txt)}</span>'
+        )
+    return f'<span class="rect-tag subtle" style="margin:0;white-space:nowrap;">AI: {esc(txt)}</span>'
 
 
 def skill_level_badges(skills: list, skill_levels: dict | None = None, default_level: str = "Menengah") -> str:
@@ -1435,8 +1517,9 @@ elif curr_view == "signup":
                     acc_key = reg_email.strip().lower()
                     new_prof = {
                         "name": reg_name.strip(), "major": "", "year": 2026, "campus": reg_campus.strip(),
-                        "role": "Software / Fullstack Developer", "skills": [],
-                        "level": "Menengah", "availability": "", "contact": "", "portfolio": "", "photo": ""
+                        "role": "Software / Fullstack Developer", "skills": [], "skill_levels": {},
+                        "level": "Menengah", "vibe_pref": "Fleksibel",
+                        "availability": "", "availability_slots": [], "contact": "", "portfolio": "", "photo": ""
                     }
                     st.session_state.accounts[acc_key] = {
                         "name": reg_name.strip(),
@@ -1519,8 +1602,9 @@ else:
                     <div style="display:flex;align-items:center;gap:16px;min-width:0;">
                         {hero_avatar}
                         <div style="min-width:0;">
-                            <div style="margin-bottom:5px;">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;">
                                 <span class="rect-tag" style="margin:0;">{esc(prof.get('role', 'Kolaborator'))}</span>
+                                {vibe_badge(prof.get('vibe_pref', 'Fleksibel'))}
                             </div>
                             <div style="font-size:22px;font-weight:800;letter-spacing:-0.025em;color:#fff;line-height:1.2;">{esc(disp_name)}</div>
                             <div style="font-size:13px;color:var(--muted);margin-top:3px;">{esc(disp_affil)}</div>
@@ -1560,10 +1644,15 @@ else:
                     TIME_SLOT_OPTS,
                     default=valid_default_slots or [TIME_SLOT_OPTS[1], TIME_SLOT_OPTS[3]],
                 )
+                curr_vibe = prof.get("vibe_pref", "Fleksibel")
+                vibe_pref = st.selectbox(
+                    "Preferensi Vibe Coding / AI *",
+                    VIBE_USER_OPTS,
+                    index=VIBE_USER_OPTS.index(curr_vibe) if curr_vibe in VIBE_USER_OPTS else 2,
+                )
                 c_wa, c_pf = st.columns(2, gap="small")
-                contact = c_wa.text_input("Kontak WhatsApp / LinkedIn", value=prof.get("contact", ""), placeholder="wa.me/62812...")
-                portfolio = c_pf.text_input("Portofolio / GitHub (Opsional)", value=prof["portfolio"], placeholder="github.com/username")
-                uploaded_photo = st.file_uploader("Foto Profil (Opsional, PNG/JPG)", type=["png", "jpg", "jpeg", "webp"])
+                contact = c_wa.text_input("WhatsApp / LinkedIn", value=prof.get("contact", ""), placeholder="wa.me/62812...")
+                portfolio = c_pf.text_input("Portofolio / GitHub", value=prof["portfolio"], placeholder="github.com/username")
 
             new_skill_levels = {}
             if skills:
@@ -1578,6 +1667,8 @@ else:
                             index=LEVEL_OPTS.index(prev_lvl) if prev_lvl in LEVEL_OPTS else 1,
                             key=f"sk_lvl_{sk}",
                         )
+
+            uploaded_photo = st.file_uploader("Foto Profil (Opsional, PNG/JPG/WEBP)", type=["png", "jpg", "jpeg", "webp"])
 
             st.write("")
             if st.button("Simpan Perubahan Profil", key="save_profile_btn", width="stretch", type="primary"):
@@ -1601,6 +1692,7 @@ else:
                         "skills": skills,
                         "skill_levels": new_skill_levels,
                         "level": dominant_lvl,
+                        "vibe_pref": vibe_pref,
                         "availability": avail_str,
                         "availability_slots": avail_slots,
                         "contact": contact.strip(),
@@ -1643,43 +1735,90 @@ else:
             </div>
         """)
 
-        c1, c2, c3 = st.columns([2.2, 1, 1], gap="small")
+        c1, c2, c3, c4 = st.columns([1.8, 1, 1.05, 0.9], gap="small")
         q = c1.text_input("Cari", placeholder="Cari nama kompetisi, penyelenggara, peran, atau skill...", label_visibility="collapsed").strip().lower()
         cat_f = c2.selectbox("Kategori", ["Semua Kategori", *CAT_OPTS], label_visibility="collapsed")
-        sort_f = c3.selectbox("Urutan", ["Deadline Terdekat", "Nama (A-Z)", "Terbaru"], label_visibility="collapsed")
+        vibe_f = c3.selectbox("Kebijakan AI", ["Semua Kebijakan AI", *VIBE_COMP_OPTS], label_visibility="collapsed")
+        sort_f = c4.selectbox("Urutan", ["Deadline Terdekat", "Nama (A-Z)", "Terbaru"], label_visibility="collapsed")
 
-        with st.expander("+ Tambah Kompetisi Baru (Auto-Detect Kategori, Peran, & Skill)"):
+        with st.expander("+ Cek atau Tambah Kompetisi Baru (Auto-Suggest & Anti-Duplikat)"):
             html("""
                 <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
-                    Ketik <b>Nama Kompetisi</b> terlebih dahulu (misal: <i>GarudaHacks AI Datathon</i> atau <i>Bionix Business Case</i>) lalu tekan Enter — kategori, peran, dan skill otomatis menyesuaikan.
+                    Ketik nama lomba (misal: <i>gema</i> untuk <b>GEMASTIK</b>). Jika sudah ada di katalog, sistem langsung mengarahkanmu untuk membuat tim agar tidak ada data ganda.
                 </div>
             """)
-            f1, f2, f3 = st.columns([1.4, 1, 0.7], gap="small")
-            title_in = f1.text_input("Nama Kompetisi *", key="new_comp_title", placeholder="Contoh: GarudaHacks AI Datathon 2026")
-            auto_cat, auto_roles, auto_skills = auto_detect_comp_specs(title_in)
-            cat_in = f2.selectbox("Kategori Bidang", CAT_OPTS, index=CAT_OPTS.index(auto_cat))
-            team_size_in = f3.number_input("Ukuran Tim (Orang)", 2, 8, 3)
+            existing_titles = [c["title"] for c in comps]
+            if "accept_new_options" in inspect.signature(st.selectbox).parameters:
+                title_in = st.selectbox(
+                    "Cari atau Ketik Nama Kompetisi *",
+                    existing_titles,
+                    index=None,
+                    placeholder="Ketik 'gema' untuk lihat Gemastik, atau ketik nama lomba baru...",
+                    accept_new_options=True,
+                    key="new_comp_title_select",
+                ) or ""
+            else:
+                title_in = st.text_input(
+                    "Cari atau Ketik Nama Kompetisi *",
+                    key="new_comp_title",
+                    placeholder="Contoh: Gemastik atau GarudaHacks AI Datathon 2026",
+                )
 
-            f4, f5 = st.columns(2, gap="small")
-            org_in = f4.text_input("Penyelenggara", key="new_comp_org", placeholder="Contoh: Universitas / Kementerian / Institusi")
-            ddl_in = f5.date_input("Batas Pendaftaran", key="new_comp_ddl")
+            matched_existing = find_existing_competition(title_in, comps)
+            if matched_existing:
+                html(f"""
+                    <div style="background:rgba(139,94,60,0.16);border:1px solid var(--border-strong);border-radius:12px;padding:16px 18px;margin:8px 0 12px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+                            <span style="font-size:10.5px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--brown-light);">KOMPETISI SUDAH TERDAFTAR DI KATALOG</span>
+                            {vibe_badge(matched_existing.get('vibe_policy', 'Boleh Vibe Coding'))}
+                        </div>
+                        <div style="font-size:17px;font-weight:800;color:#fff;margin-bottom:3px;">{esc(matched_existing['title'])}</div>
+                        <div style="font-size:12.5px;color:var(--muted);">
+                            {esc(matched_existing['category'])} · Penyelenggara: <b style="color:var(--ink)">{esc(matched_existing['organizer'])}</b> · Tenggat: <b style="color:var(--ink)">{esc(matched_existing['deadline'])}</b>
+                        </div>
+                        <div style="font-size:12.5px;color:var(--ink);margin-top:8px;">
+                            Kamu tidak perlu menambahkan lomba ini lagi — langsung bentuk tim atau cari rekan untuk kompetisi ini.
+                        </div>
+                    </div>
+                """)
+                dup_c1, dup_c2 = st.columns(2, gap="small")
+                with dup_c1:
+                    if st.button("Bentuk Tim untuk Lomba Ini →", key="dup_go_team", width="stretch", type="primary"):
+                        st.session_state.team_target_comp = matched_existing["title"]
+                        st.session_state.active_page = "Tim Saya"
+                        st.rerun()
+                with dup_c2:
+                    if st.button("Cari Rekan untuk Lomba Ini →", key="dup_go_rec", width="stretch", type="secondary"):
+                        st.session_state.selected_comp = matched_existing["title"]
+                        st.session_state.active_page = "Rekomendasi"
+                        st.rerun()
+            elif title_in.strip():
+                auto_cat, auto_roles, auto_skills = auto_detect_comp_specs(title_in)
+                f2, f3 = st.columns([1.4, 0.8], gap="small")
+                cat_in = f2.selectbox("Kategori Bidang", CAT_OPTS, index=CAT_OPTS.index(auto_cat))
+                team_size_in = f3.number_input("Ukuran Tim (Orang)", 2, 8, 3)
 
-            f6, f7 = st.columns(2, gap="small")
-            roles_req = f6.multiselect(
-                "Peran yang Dibutuhkan",
-                ROLE_OPTS,
-                default=[r for r in auto_roles if r in ROLE_OPTS],
-                key=f"roles_auto_{auto_cat}",
-            )
-            skills_req = f7.multiselect(
-                "Keahlian yang Dibutuhkan",
-                SKILL_OPTS,
-                default=[s for s in auto_skills if s in SKILL_OPTS],
-                key=f"skills_auto_{auto_cat}",
-            )
+                f4, f5, f6_v = st.columns([1.2, 0.9, 1], gap="small")
+                org_in = f4.text_input("Penyelenggara", key="new_comp_org", placeholder="Contoh: Universitas / Kementerian / Institusi")
+                ddl_in = f5.date_input("Batas Pendaftaran", key="new_comp_ddl")
+                default_vibe_idx = 1 if auto_cat == "Competitive Programming" else 0
+                vibe_in = f6_v.selectbox("Kebijakan Vibe Coding / AI", VIBE_COMP_OPTS, index=default_vibe_idx)
 
-            if st.button("Simpan Kompetisi ke Katalog", key="btn_save_comp", width="stretch", type="primary"):
-                if title_in.strip():
+                f6, f7 = st.columns(2, gap="small")
+                roles_req = f6.multiselect(
+                    "Peran yang Dibutuhkan",
+                    ROLE_OPTS,
+                    default=[r for r in auto_roles if r in ROLE_OPTS],
+                    key=f"roles_auto_{auto_cat}",
+                )
+                skills_req = f7.multiselect(
+                    "Keahlian yang Dibutuhkan",
+                    SKILL_OPTS,
+                    default=[s for s in auto_skills if s in SKILL_OPTS],
+                    key=f"skills_auto_{auto_cat}",
+                )
+
+                if st.button("Simpan Kompetisi ke Katalog", key="btn_save_comp", width="stretch", type="primary"):
                     final_roles = roles_req or auto_roles
                     final_skills = skills_req or auto_skills
                     comps.insert(0, {
@@ -1688,17 +1827,17 @@ else:
                         "organizer": org_in.strip() or "Penyelenggara Nasional",
                         "deadline": str(ddl_in),
                         "team_size": team_size_in,
+                        "vibe_policy": vibe_in,
                         "roles_needed": final_roles,
                         "required_skills": final_skills,
                     })
                     st.toast(f"Kompetisi '{title_in.strip()}' berhasil ditambahkan.")
                     st.rerun()
-                else:
-                    st.warning("Nama kompetisi wajib diisi.")
 
         filtered = [
             c for c in comps
             if (cat_f == "Semua Kategori" or c["category"] == cat_f)
+            and (vibe_f == "Semua Kebijakan AI" or c.get("vibe_policy", "Boleh Vibe Coding") == vibe_f)
             and (
                 not q
                 or q in c["title"].lower()
@@ -1739,8 +1878,11 @@ else:
                             html(f"""
                                 <div class="comp-banner-wrap">
                                     <div class="comp-banner-bg" style="background-image:linear-gradient(180deg, rgba(10,8,7,.32) 0%, rgba(18,15,13,.96) 100%), url('{photo_bg}');"></div>
-                                    <span class="rect-tag" style="position:relative;z-index:1;margin:0;backdrop-filter:blur(8px);">{esc(comp['category'])}</span>
-                                    <span style="position:relative;z-index:1;font-size:11.5px;color:#fff;font-weight:700;background:rgba(10,8,7,0.68);border:1px solid var(--border);padding:4px 10px;border-radius:6px;backdrop-filter:blur(8px);">
+                                    <div style="position:relative;z-index:1;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                        <span class="rect-tag" style="margin:0;backdrop-filter:blur(8px);">{esc(comp['category'])}</span>
+                                        {vibe_badge(comp.get('vibe_policy', 'Boleh Vibe Coding'))}
+                                    </div>
+                                    <span style="position:relative;z-index:1;font-size:11.5px;color:#fff;font-weight:700;background:rgba(10,8,7,0.68);border:1px solid var(--border);padding:4px 10px;border-radius:6px;backdrop-filter:blur(8px);white-space:nowrap;">
                                         Tim {t_size} Orang &nbsp;·&nbsp; Tenggat {esc(comp['deadline'])}
                                     </span>
                                 </div>
@@ -1757,10 +1899,17 @@ else:
                                     </div>
                                 </div>
                             """)
-                            if st.button("Cari Rekan untuk Lomba Ini →", key=f"match_comp_{i}", width="stretch", type="primary"):
-                                st.session_state.selected_comp = comp["title"]
-                                st.session_state.active_page = "Rekomendasi"
-                                st.rerun()
+                            cb1, cb2 = st.columns(2, gap="small")
+                            with cb1:
+                                if st.button("Buat Tim", key=f"team_comp_{i}", width="stretch", type="secondary"):
+                                    st.session_state.team_target_comp = comp["title"]
+                                    st.session_state.active_page = "Tim Saya"
+                                    st.rerun()
+                            with cb2:
+                                if st.button("Cari Rekan →", key=f"match_comp_{i}", width="stretch", type="primary"):
+                                    st.session_state.selected_comp = comp["title"]
+                                    st.session_state.active_page = "Rekomendasi"
+                                    st.rerun()
                 st.write("")
 
     # --------------------------------------------------------------------------
@@ -1776,6 +1925,7 @@ else:
                 "skills": ["Python", "Machine Learning", "Backend"],
                 "skill_levels": {"Python": "Mahir", "Machine Learning": "Mahir", "Backend": "Menengah"},
                 "level": "Mahir",
+                "vibe_pref": "Boleh Vibe Coding (AI-Assisted)",
                 "availability": "Senin–Jumat Malam (18:00–22:00), Sabtu–Minggu Sore–Malam (15:00–22:00)",
                 "availability_slots": ["Senin–Jumat Malam (18:00–22:00)", "Sabtu–Minggu Sore–Malam (15:00–22:00)"],
                 "contact": "https://wa.me/628121000001",
@@ -1789,6 +1939,7 @@ else:
                 "skills": ["UI/UX", "Frontend/Web", "Pitching"],
                 "skill_levels": {"UI/UX": "Mahir", "Frontend/Web": "Menengah", "Pitching": "Mahir"},
                 "level": "Mahir",
+                "vibe_pref": "Fleksibel",
                 "availability": "Fleksibel Setiap Hari",
                 "availability_slots": ["Fleksibel Setiap Hari"],
                 "contact": "https://wa.me/628121000002",
@@ -1802,6 +1953,7 @@ else:
                 "skills": ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
                 "skill_levels": {"Business Analysis": "Mahir", "Finance": "Mahir", "Public Speaking": "Menengah", "Pitching": "Mahir"},
                 "level": "Mahir",
+                "vibe_pref": "No-AI / Coding Manual",
                 "availability": "Sabtu–Minggu Pagi–Siang (09:00–15:00), Sabtu–Minggu Sore–Malam (15:00–22:00)",
                 "availability_slots": ["Sabtu–Minggu Pagi–Siang (09:00–15:00)", "Sabtu–Minggu Sore–Malam (15:00–22:00)"],
                 "contact": "https://wa.me/628121000003",
@@ -1815,6 +1967,7 @@ else:
                 "skills": ["Python", "Backend", "Cyber Security"],
                 "skill_levels": {"Python": "Mahir", "Backend": "Mahir", "Cyber Security": "Menengah"},
                 "level": "Menengah",
+                "vibe_pref": "No-AI / Coding Manual",
                 "availability": "Senin–Jumat Malam (18:00–22:00)",
                 "availability_slots": ["Senin–Jumat Malam (18:00–22:00)"],
                 "contact": "https://wa.me/628121000004",
@@ -1828,6 +1981,7 @@ else:
                 "skills": ["Frontend/Web", "UI/UX", "Python"],
                 "skill_levels": {"Frontend/Web": "Mahir", "UI/UX": "Menengah", "Python": "Pemula"},
                 "level": "Menengah",
+                "vibe_pref": "Boleh Vibe Coding (AI-Assisted)",
                 "availability": "Senin–Jumat Sore (15:00–18:00), Senin–Jumat Malam (18:00–22:00)",
                 "availability_slots": ["Senin–Jumat Sore (15:00–18:00)", "Senin–Jumat Malam (18:00–22:00)"],
                 "contact": "https://wa.me/628121000005",
@@ -1841,6 +1995,7 @@ else:
                 "skills": ["Business Analysis", "Public Speaking", "Pitching", "UI/UX"],
                 "skill_levels": {"Business Analysis": "Menengah", "Public Speaking": "Mahir", "Pitching": "Mahir", "UI/UX": "Menengah"},
                 "level": "Mahir",
+                "vibe_pref": "Fleksibel",
                 "availability": "Senin–Jumat Malam (18:00–22:00), Sabtu–Minggu Pagi–Siang (09:00–15:00)",
                 "availability_slots": ["Senin–Jumat Malam (18:00–22:00)", "Sabtu–Minggu Pagi–Siang (09:00–15:00)"],
                 "contact": "https://wa.me/628121000006",
@@ -1870,21 +2025,23 @@ else:
             </div>
         """)
 
-        c1, c2, c3 = st.columns([2.2, 1, 1], gap="small")
+        c1, c2, c3, c4 = st.columns([1.7, 1.1, 0.95, 1.05], gap="small")
         q_cand = c1.text_input("Cari Kandidat", placeholder="Cari nama, universitas, atau keahlian rekan...", label_visibility="collapsed").strip().lower()
         sel_title = c2.selectbox("Target Kompetisi", comp_titles, index=comp_titles.index(st.session_state.selected_comp), label_visibility="collapsed")
         st.session_state.selected_comp = sel_title
         role_filter = c3.selectbox("Filter Peran", ["Semua Peran", *ROLE_OPTS], label_visibility="collapsed")
+        vibe_cand_filter = c4.selectbox("Filter Vibe Coding", ["Semua Gaya Kerja", *VIBE_USER_OPTS], label_visibility="collapsed")
 
         active_comp = next((c for c in comps if c["title"] == sel_title), None)
         user_circ_avatar = avatar(prof.get("name", ""), size=36, photo_url=prof.get("photo", ""))
         html(f"""
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:12px 18px;margin-top:8px;margin-bottom:16px;background:rgba(18,14,12,0.78);backdrop-filter:blur(22px);border:1px solid var(--border);border-radius:12px;">
-                <div style="display:flex;align-items:center;gap:12px;">
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
                     {user_circ_avatar}
                     <div style="font-size:13px;color:var(--ink);">
                         Target: <b style="color:#fff">{esc(sel_title)}</b> &nbsp;·&nbsp; Peranmu: <b style="color:var(--brown-light)">{esc(prof.get('role', 'Belum diatur'))}</b>
                     </div>
+                    {vibe_badge(prof.get('vibe_pref', 'Fleksibel'))}
                 </div>
                 <div style="font-size:11.5px;font-weight:700;color:var(--brown-light);background:var(--brown-soft);border:1px solid var(--border-strong);padding:5px 12px;border-radius:6px;">
                     Rumus: 0.50 × Skill + 0.30 × Role + 0.20 × Time
@@ -1896,7 +2053,9 @@ else:
         for c in candidates:
             if role_filter != "Semua Peran" and c.get("role") and c.get("role") != role_filter:
                 continue
-            haystack = f"{c['name']} {c['campus']} {c['major']} {' '.join(c['skills'])}".lower()
+            if vibe_cand_filter != "Semua Gaya Kerja" and c.get("vibe_pref", "Fleksibel") != vibe_cand_filter:
+                continue
+            haystack = f"{c['name']} {c['campus']} {c['major']} {' '.join(c['skills'])} {c.get('vibe_pref', '')}".lower()
             if q_cand and q_cand not in haystack:
                 continue
             breakdown = compute_match_breakdown(prof, c, active_comp)
@@ -1935,7 +2094,7 @@ else:
                                         <div style="min-width:0;flex:1;">
                                             <div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:nowrap;overflow:hidden;">
                                                 <span class="rect-tag" style="margin:0;white-space:nowrap;">{esc(c_role)}</span>
-                                                <span class="rect-tag subtle" style="margin:0;white-space:nowrap;">{esc(fit_reason)}</span>
+                                                {vibe_badge(c.get('vibe_pref', 'Fleksibel'))}
                                             </div>
                                             <div style="font-size:20px;font-weight:800;letter-spacing:-0.025em;color:#fff;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{esc(c['name'])}</div>
                                             <div style="font-size:12.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{esc(c.get('major') or 'Mahasiswa')} · {esc(c.get('campus') or 'Universitas')}</div>
@@ -2021,7 +2180,9 @@ else:
             tc1, tc2 = st.columns(2, gap="medium")
             with tc1:
                 t_name = st.text_input("Nama Tim *", placeholder="Contoh: Garuda UI Team")
-                t_comp = st.selectbox("Target Kompetisi", comp_choices)
+                pre_comp = st.session_state.get("team_target_comp", "")
+                comp_idx = comp_choices.index(pre_comp) if pre_comp in comp_choices else 0
+                t_comp = st.selectbox("Target Kompetisi", comp_choices, index=comp_idx)
                 t_max = st.number_input("Kapasitas Maksimal Anggota", 2, 6, 3)
             with tc2:
                 t_roles = st.multiselect("Peran Anggota yang Dicari", ROLE_OPTS, default=[ROLE_OPTS[3], ROLE_OPTS[6]])
