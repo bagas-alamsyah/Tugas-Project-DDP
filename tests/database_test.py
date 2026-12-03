@@ -1,0 +1,119 @@
+import pytest
+
+from models import (
+    ColumnExistError,
+    _resolve_connection,
+    _try_get_db_config,
+    reset_all,
+)
+
+
+class TestConfigAndInit:
+    def test_try_get_db_config_variants(self):
+        assert _try_get_db_config({"db": {"path": "a.db"}}) == {"path": "a.db"}
+        assert _try_get_db_config({"database": {"path": "b.db"}}) == {"path": "b.db"}
+        assert _try_get_db_config({"app": {"database": {"path": "c.db"}}}) == {"path": "c.db"}
+        assert _try_get_db_config({"other": {"x": 1}}) == {}
+
+    def test_resolve_connection_modes(self):
+        local = _resolve_connection({"path": "local.db"})
+        assert local == {
+            "target": "local.db",
+            "sync_url": None,
+            "auth_token": None,
+            "is_replica": False,
+            "is_local": True,
+        }
+
+        file_url = _resolve_connection({"url": "file:data/dev.db"})
+        assert file_url["target"] == "data/dev.db"
+        assert file_url["is_local"] is True
+        assert file_url["is_replica"] is False
+
+        replica = _resolve_connection(
+            {"url": "libsql://example.turso.io", "path": "rep.db", "auth_token": "tok"}
+        )
+        assert replica["is_replica"] is True
+        assert replica["is_local"] is True
+        assert replica["sync_url"] == "libsql://example.turso.io"
+        assert replica["auth_token"] == "tok"
+
+        remote = _resolve_connection({"url": "libsql://example.turso.io", "auth_token": "tok"})
+        assert remote["is_local"] is False
+        assert remote["is_replica"] is False
+
+        with pytest.raises(AssertionError):
+            _resolve_connection({})
+
+    def test_init_all_and_reset_all(self, db_cfg):
+        dbs = reset_all(db_cfg, allow_reset=True)
+        expected_keys = {
+            "users",
+            "competitions",
+            "competition_roles",
+            "competition_skills",
+            "participants",
+            "skills",
+            "availability",
+            "teams",
+            "team_roles",
+            "team_members",
+        }
+        assert set(dbs.keys()) == expected_keys
+
+        uid = dbs["users"].register("ada@example.com", "secret123")
+        assert dbs["users"].get(uid) is not None
+
+        with pytest.raises(RuntimeError):
+            reset_all(db_cfg)
+
+        dbs_after = reset_all(db_cfg, allow_reset=True)
+        assert dbs_after["users"].all() == []
+
+
+class TestDatabaseBase:
+    def test_crud_operations(self, dbs):
+        users = dbs["users"]
+        uid = users.insert(
+            email="base@example.com",
+            username="baseuser",
+            password_hash="hash",
+            display_name="Base User",
+        )
+        assert isinstance(uid, int)
+        assert users.get(uid)["username"] == "baseuser"
+        assert users.get("not-an-int") is None
+        assert users.get(99999) is None
+
+        assert len(users.all()) == 1
+        assert len(users.find()) == 1
+        assert users.find_one(username="baseuser")["id"] == uid
+        assert users.find_one(username="missing") is None
+
+        with pytest.raises(ValueError):
+            users.find(nonexistent_col="x")
+
+        assert users.update(uid) is False
+        with pytest.raises(ValueError):
+            users.update(uid, nonexistent_col="x")
+
+        assert users.update(uid, display_name="Updated") is True
+        assert users.get(uid)["display_name"] == "Updated"
+
+        assert users.set(uid, "major", "Ilmu Komputer") is True
+        assert users.get(uid)["major"] == "Ilmu Komputer"
+
+        assert users.delete(uid) is True
+        assert users.delete(uid) is False
+        assert users.get(uid) is None
+
+    def test_new_column_and_validation(self, dbs):
+        users = dbs["users"]
+        users.new_column("bio", "TEXT", "DEFAULT ''")
+        assert "bio" in users.columns
+
+        with pytest.raises(ColumnExistError):
+            users.new_column("bio", "TEXT")
+
+        with pytest.raises(ValueError):
+            users.new_column("bad-col-name", "TEXT")

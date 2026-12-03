@@ -1,10 +1,51 @@
-import sqlite3 as sql
-from contextlib import contextmanager
-from pathlib import Path
-
+import os
 import re
+from contextlib import contextmanager
 from datetime import date
 from enum import IntEnum
+from pathlib import Path
+
+import bcrypt
+
+try:                                   # official package name
+    import libsql
+except ImportError:                    # older releases shipped as libsql_experimental
+    import libsql_experimental as libsql
+
+
+# libsql surfaces SQLite constraint / RAISE(ABORT, ...) failures as
+# libsql.IntegrityError, libsql.Error, or ValueError depending on binding version.
+DB_CONSTRAINT_ERRORS = tuple(
+    t for t in (
+        getattr(libsql, "IntegrityError", None),
+        getattr(libsql, "Error", None),
+        ValueError,
+    )
+    if isinstance(t, type)
+)
+
+
+def _is_constraint_error(exc: BaseException) -> bool:
+    """Return True if exc represents a SQLite/libsql constraint or trigger failure."""
+    integrity_err = getattr(libsql, "IntegrityError", None)
+    if isinstance(integrity_err, type) and isinstance(exc, integrity_err):
+        return True
+    if not isinstance(exc, DB_CONSTRAINT_ERRORS):
+        return False
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "constraint",
+            "unique",
+            "foreign key",
+            "check",
+            "not null",
+            "abort",
+            "overlaps",
+        )
+    )
+
 
 def _try_get_db_config(cfg) -> dict:
     accepted_acronyms = ['db', 'database']
@@ -18,6 +59,38 @@ def _try_get_db_config(cfg) -> dict:
                 return result
 
     return {}
+
+
+def _resolve_connection(db_cfg: dict) -> dict:
+    """
+    Turn the [database] config into connection settings.
+
+    Accepted keys (all optional, but at least one of url / path is required):
+        url         : "libsql://<db>.turso.io" (remote), or "file:data/dev.db" (local)
+        auth_token  : Turso token. Falls back to env TURSO_AUTH_TOKEN.
+        path        : local file. Alone -> plain local database (legacy behaviour).
+                      Together with a remote url -> embedded replica that syncs to Turso.
+
+    Returns {"target", "sync_url", "auth_token", "is_replica", "is_local"}.
+    """
+    url = (db_cfg.get("url") or "").strip()
+    path = (db_cfg.get("path") or "").strip()
+    token = db_cfg.get("auth_token") or os.environ.get("TURSO_AUTH_TOKEN")
+
+    if url.startswith("file:"):                      # local file, no Turso involved
+        return {"target": url[len("file:"):], "sync_url": None,
+                "auth_token": None, "is_replica": False, "is_local": True}
+    if url and path:                                 # embedded replica
+        return {"target": path, "sync_url": url,
+                "auth_token": token, "is_replica": True, "is_local": True}
+    if url:                                          # remote only
+        return {"target": url, "sync_url": None,
+                "auth_token": token, "is_replica": False, "is_local": False}
+    if path:                                         # local only
+        return {"target": path, "sync_url": None,
+                "auth_token": None, "is_replica": False, "is_local": True}
+    raise AssertionError(
+        "Database config needs 'url' (Turso or file:...) and/or 'path'.")
 
 
 class ColumnExistError(Exception):
@@ -126,6 +199,65 @@ def _intersect(a, b):
     return out
 
 # --------------------------------------------------------------------------
+# libsql adapters
+# libsql returns plain tuples (no sqlite3.Row). These thin wrappers turn rows
+# into dicts so every subclass keeps using r["col"] and dict(r) unchanged.
+# --------------------------------------------------------------------------
+class _Cursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def fetchone(self):
+        return Database._fetchone(self._raw)
+
+    def fetchall(self):
+        return Database._fetchall(self._raw)
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+    @property
+    def lastrowid(self):
+        return self._raw.lastrowid
+
+    @property
+    def rowcount(self):
+        return self._raw.rowcount
+
+
+class _Connection:
+    _READ_VERBS = ("SELECT", "PRAGMA", "EXPLAIN")
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.wrote = False          # True once anything other than a read ran
+
+    def execute(self, sql, params=()):
+        verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        if verb not in self._READ_VERBS:
+            self.wrote = True
+        return _Cursor(self._raw.execute(sql, params))
+
+    def executescript(self, script):
+        self.wrote = True
+        self._raw.executescript(script)
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def sync(self):
+        self._raw.sync()
+
+    def close(self):
+        close = getattr(self._raw, "close", None)
+        if close:
+            close()
+
+
+# --------------------------------------------------------------------------
 # Base class
 # --------------------------------------------------------------------------
 class Database:
@@ -135,36 +267,72 @@ class Database:
     Subclasses define:
         table_name       : str
         schema           : the body of CREATE TABLE (columns + constraints)
+        triggers         : tuple of CREATE TRIGGER statements for this table
         required_columns : {name: (type, constraints)} added later with
                            ALTER TABLE. Use for columns added AFTER release.
                            (ALTER cannot add UNIQUE or non-constant defaults.)
+
+    Construction:
+        UserDB(cfg)                    creates its own table (handy in tests)
+        UserDB(cfg, auto_init=False)   skips DDL; init_all() creates every
+                                       table in one batch instead.
     """
     table_name = None
     schema = "id INTEGER PRIMARY KEY AUTOINCREMENT"
+    triggers = ()
     required_columns = {}
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, auto_init: bool = True):
         self.cfg = _try_get_db_config(cfg)
         assert self.cfg, "Cannot find database configuration."
-        self.path = self.cfg["path"]
+        self._conn_cfg = _resolve_connection(self.cfg)
+        self.path = self._conn_cfg["target"]          # kept for compatibility
 
         if not (self.table_name and self.table_name.isidentifier()):
             raise ValueError(f"Invalid table name: {self.table_name}")
 
         self.columns = []
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
-        self._sync_columns()
+        if self._conn_cfg["is_local"]:
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        if auto_init:
+            self._init_db()
+            self._sync_columns()
+
+    # ---- row helpers -----------------------------------------------------
+    @staticmethod
+    def _fetchone(cur):
+        """Next row of a raw libsql cursor as a dict, or None."""
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return dict(zip([c[0] for c in cur.description], row))
+
+    @staticmethod
+    def _fetchall(cur):
+        """All remaining rows of a raw libsql cursor as a list of dicts."""
+        names = [c[0] for c in cur.description] if cur.description else []
+        return [dict(zip(names, r)) for r in cur.fetchall()]
 
     # ---- connection ------------------------------------------------------
+    def _open_raw(self):
+        c = self._conn_cfg
+        kwargs = {}
+        if c["auth_token"]:
+            kwargs["auth_token"] = c["auth_token"]
+        if c["sync_url"]:
+            kwargs["sync_url"] = c["sync_url"]
+        return libsql.connect(c["target"], **kwargs)
+
     @contextmanager
     def _connect(self):
-        conn = sql.connect(self.path)
-        conn.row_factory = sql.Row
-        conn.execute("PRAGMA foreign_keys = ON")
+        conn = _Connection(self._open_raw())
         try:
+            conn.execute("PRAGMA foreign_keys = ON")
             yield conn
             conn.commit()
+            # Embedded replica: push local writes to Turso after they commit.
+            if self._conn_cfg["is_replica"] and conn.wrote:
+                conn.sync()
         except Exception:
             conn.rollback()
             raise
@@ -172,12 +340,18 @@ class Database:
             conn.close()
 
     # ---- schema ----------------------------------------------------------
+    @classmethod
+    def ddl_statements(cls):
+        """CREATE TABLE plus this table's triggers, ready to run."""
+        return [f"CREATE TABLE IF NOT EXISTS {cls.table_name} ({cls.schema})",
+                *cls.triggers]
+
     def _init_db(self):
+        # No journal_mode pragma: WAL is a local-file concept and has no
+        # meaning for Turso.
         with self._connect() as conn:
-            conn.execute("PRAGMA journal_mode = WAL")  # persistent, set once
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {self.table_name} ({self.schema})"
-            )
+            for stmt in self.ddl_statements():
+                conn.execute(stmt)
 
     def _get_columns(self):
         with self._connect() as conn:
@@ -207,6 +381,8 @@ class Database:
                 self.new_column(name, typ, cons)
 
     def _check_columns(self, names):
+        if not self.columns:            # lazy: filled on first use after init_all
+            self._get_columns()
         bad = set(names) - set(self.columns)
         if bad:
             raise ValueError(f"Unknown columns for {self.table_name}: {bad}")
@@ -287,35 +463,88 @@ class Database:
 class UserDB(Database):
     table_name = "users"
     schema = """
-        id            INTEGER PRIMARY KEY AUTOINCREMENT,
-        username      TEXT NOT NULL UNIQUE,
-        display_name  TEXT NOT NULL DEFAULT '',
-        email         TEXT UNIQUE,
-        whatsapp      TEXT UNIQUE,
-        affiliation   TEXT,
-        is_active     INTEGER NOT NULL DEFAULT 1,
-        is_admin      INTEGER NOT NULL DEFAULT 0,
-        created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+        email                TEXT NOT NULL UNIQUE,
+        username             TEXT UNIQUE,
+        password_hash        TEXT NOT NULL,
+        display_name         TEXT NOT NULL DEFAULT '',
+        affiliation          TEXT,
+        major                TEXT,
+        year                 INTEGER NOT NULL DEFAULT 2026,
+        role                 TEXT,
+        experience_level     TEXT NOT NULL DEFAULT 'Menengah',
+        availability_summary TEXT,
+        contact              TEXT,
+        whatsapp             TEXT UNIQUE,
+        portfolio            TEXT,
+        photo                TEXT,
+        is_active            INTEGER NOT NULL DEFAULT 1,
+        is_admin             INTEGER NOT NULL DEFAULT 0,
+        created_at           TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     """
-    # Columns added after first release go here, e.g.:
-    # required_columns = {
-    #     "salt":    ("BLOB", ""),
-    #     "pw_hash": ("BLOB", ""),
-    # }
 
-    def register(self, username, display_name="", email=None,
-                 whatsapp=None, affiliation=None):
-        # Store NULL, not '', for optional UNIQUE columns
-        return self.insert(
-            username=username.strip(),
-            display_name=display_name.strip() or username.strip(),
-            email=(email or "").strip() or None,
-            whatsapp=(whatsapp or "").strip() or None,
-            affiliation=(affiliation or "").strip() or None,
-        )
+    @staticmethod
+    def hash_password(plain_password: str) -> str:
+        """Hash a password with bcrypt after validating non-empty and <= 72 UTF-8 bytes."""
+        if not isinstance(plain_password, str) or not plain_password:
+            raise ValueError("Password cannot be empty")
+        pw_bytes = plain_password.encode("utf-8")
+        if len(pw_bytes) > 72:
+            raise ValueError("Password cannot exceed 72 UTF-8 bytes")
+        return bcrypt.hashpw(pw_bytes, bcrypt.gensalt()).decode("utf-8")
 
-    def get_by_username(self, username):
-        return self.find_one(username=username.strip())
+    def register(self, email: str, password: str, display_name: str = "",
+                 affiliation: str | None = None, username: str | None = None,
+                 **profile_fields):
+        """Normalize email, hash password with bcrypt, and insert user + profile atomically."""
+        norm_email = (email or "").strip().lower()
+        if not norm_email or "@" not in norm_email:
+            raise ValueError(f"Invalid email address: {email!r}")
+
+        norm_username = (username or "").strip() or norm_email.split("@", 1)[0]
+        password_hash = self.hash_password(password)
+
+        # Store NULL, not '', for optional UNIQUE / nullable profile columns.
+        fields = {
+            "email": norm_email,
+            "username": norm_username,
+            "password_hash": password_hash,
+            "display_name": (display_name or "").strip() or norm_username,
+            "affiliation": (affiliation or "").strip() or None,
+        }
+        for key, value in profile_fields.items():
+            if isinstance(value, str):
+                cleaned = value.strip()
+                fields[key] = cleaned if cleaned else None
+            else:
+                fields[key] = value
+
+        return self.insert(**fields)
+
+    def get_by_email(self, email: str):
+        norm = (email or "").strip().lower()
+        return self.find_one(email=norm) if norm else None
+
+    def get_by_username(self, username: str):
+        clean = (username or "").strip()
+        return self.find_one(username=clean) if clean else None
+
+    def verify_password(self, email: str, plain_password: str) -> dict | None:
+        """Return user dict if email exists and password matches, else None."""
+        if not isinstance(plain_password, str) or not plain_password:
+            return None
+        pw_bytes = plain_password.encode("utf-8")
+        if len(pw_bytes) > 72:
+            return None
+        user = self.get_by_email(email)
+        if not user:
+            return None
+        stored_hash = user.get("password_hash") or ""
+        if not stored_hash:
+            return None
+        if bcrypt.checkpw(pw_bytes, stored_hash.encode("utf-8")):
+            return user
+        return None
 
     def deactivate(self, user_id):
         return self.set(user_id, "is_active", 0)
@@ -328,17 +557,54 @@ class CompetitionDB(Database):
     table_name = "competitions"
     schema = """
         id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-        name                  TEXT NOT NULL UNIQUE,
+        title                 TEXT NOT NULL UNIQUE,
+        category              TEXT NOT NULL,
+        organizer             TEXT NOT NULL DEFAULT 'Penyelenggara Nasional',
         description           TEXT NOT NULL DEFAULT '',
         created_by            INTEGER REFERENCES users(id) ON DELETE SET NULL,
         created_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        registration_deadline TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        registration_deadline TEXT NOT NULL,
         is_open               INTEGER NOT NULL DEFAULT 1,
         min_team_size         INTEGER NOT NULL DEFAULT 2
                               CHECK (min_team_size >= 2),
         team_size_range       INTEGER NOT NULL DEFAULT 0
                               CHECK (team_size_range >= 0)
     """
+
+    @staticmethod
+    def normalize_deadline(deadline) -> str:
+        """Normalize 'YYYY-MM-DD' or date to 'YYYY-MM-DD 23:59:59' UTC string."""
+        if isinstance(deadline, date):
+            return f"{deadline.isoformat()} 23:59:59"
+        if not isinstance(deadline, str):
+            raise ValueError(f"Invalid registration_deadline: {deadline!r}")
+        clean = deadline.strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean):
+            return f"{clean} 23:59:59"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", clean):
+            return clean
+        raise ValueError(
+            f"registration_deadline must be 'YYYY-MM-DD' or "
+            f"'YYYY-MM-DD HH:MM:SS', got {deadline!r}"
+        )
+
+    def create(self, title: str, category: str, registration_deadline,
+               organizer: str = "Penyelenggara Nasional",
+               description: str = "", created_by=None,
+               is_open: int = 1, min_team_size: int = 2,
+               team_size_range: int = 0):
+        """Create a competition after normalizing registration_deadline."""
+        return self.insert(
+            title=title.strip(),
+            category=category.strip(),
+            organizer=(organizer or "Penyelenggara Nasional").strip(),
+            description=(description or "").strip(),
+            created_by=created_by,
+            registration_deadline=self.normalize_deadline(registration_deadline),
+            is_open=int(bool(is_open)),
+            min_team_size=int(min_team_size),
+            team_size_range=int(team_size_range),
+        )
 
     @staticmethod
     def max_team_size(comp) -> int:
@@ -384,6 +650,75 @@ class CompetitionDB(Database):
 
 
 # --------------------------------------------------------------------------
+# competition_roles & competition_skills  (normalized child tables)
+# --------------------------------------------------------------------------
+class CompetitionRoleDB(Database):
+    table_name = "competition_roles"
+    schema = """
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        competition_id INTEGER NOT NULL
+                       REFERENCES competitions(id) ON DELETE CASCADE,
+        role_name      TEXT NOT NULL,
+        UNIQUE (competition_id, role_name)
+    """
+
+    def add_role(self, competition_id, role_name: str):
+        clean = role_name.strip()
+        if not clean:
+            raise ValueError("role_name cannot be empty")
+        return self.insert(competition_id=competition_id, role_name=clean)
+
+    def list_for_competition(self, competition_id):
+        return self.find(competition_id=competition_id)
+
+    def remove_role(self, competition_id, role_name: str):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM competition_roles "
+                "WHERE competition_id = ? AND role_name = ?",
+                (competition_id, role_name.strip()),
+            )
+            return cur.rowcount > 0
+
+
+class CompetitionSkillDB(Database):
+    table_name = "competition_skills"
+    schema = """
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        competition_id  INTEGER NOT NULL
+                        REFERENCES competitions(id) ON DELETE CASCADE,
+        skill_name      TEXT NOT NULL COLLATE NOCASE,
+        min_proficiency INTEGER NOT NULL DEFAULT 1
+                        CHECK (min_proficiency BETWEEN 1 AND 4),
+        UNIQUE (competition_id, skill_name)
+    """
+
+    def set_skill(self, competition_id, skill_name: str, min_proficiency: int = 1):
+        clean = skill_name.strip()
+        if not clean:
+            raise ValueError("skill_name cannot be empty")
+        with self._connect() as conn:
+            conn.execute("""
+                INSERT INTO competition_skills (competition_id, skill_name, min_proficiency)
+                VALUES (?, ?, ?)
+                ON CONFLICT(competition_id, skill_name) DO UPDATE SET
+                    min_proficiency = excluded.min_proficiency
+            """, (competition_id, clean, int(min_proficiency)))
+
+    def list_for_competition(self, competition_id):
+        return self.find(competition_id=competition_id)
+
+    def remove_skill(self, competition_id, skill_name: str):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM competition_skills "
+                "WHERE competition_id = ? AND skill_name = ?",
+                (competition_id, skill_name.strip()),
+            )
+            return cur.rowcount > 0
+
+
+# --------------------------------------------------------------------------
 # participants  (link: user <-> competition)
 # --------------------------------------------------------------------------
 class ParticipantDB(Database):
@@ -400,7 +735,7 @@ class ParticipantDB(Database):
     """
 
     def join(self, user_id, competition_id):
-        """Raises sqlite3.IntegrityError if already joined."""
+        """Raises a DB_CONSTRAINT_ERRORS exception if already joined."""
         return self.insert(user_id=user_id, competition_id=competition_id)
 
     def leave(self, user_id, competition_id):
@@ -447,6 +782,14 @@ class ParticipantDB(Database):
 # --------------------------------------------------------------------------
 class SkillDB(Database):
     table_name = "skills"
+    LEVEL_LABELS = {
+        1: "Pemula",
+        2: "Menengah",
+        3: "Mahir",
+        4: "Expert",
+    }
+    LABEL_TO_LEVEL = {label.lower(): level for level, label in LEVEL_LABELS.items()}
+
     schema = """
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id     INTEGER NOT NULL
@@ -457,15 +800,38 @@ class SkillDB(Database):
         UNIQUE (user_id, skill_name)
     """
 
+    @classmethod
+    def level_to_label(cls, level: int) -> str:
+        """Convert proficiency integer (1..4) to its Indonesian label."""
+        if isinstance(level, bool) or not isinstance(level, int) or level not in cls.LEVEL_LABELS:
+            raise ValueError(f"Proficiency level must be 1..4, got {level!r}")
+        return cls.LEVEL_LABELS[level]
+
+    @classmethod
+    def label_to_level(cls, value) -> int:
+        """Convert proficiency label or integer (1..4) to an integer 1..4."""
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value in cls.LEVEL_LABELS:
+                return value
+            raise ValueError(f"Proficiency level must be 1..4, got {value!r}")
+        if isinstance(value, str):
+            key = value.strip().lower()
+            if key in cls.LABEL_TO_LEVEL:
+                return cls.LABEL_TO_LEVEL[key]
+            if key.isdigit() and int(key) in cls.LEVEL_LABELS:
+                return int(key)
+        raise ValueError(f"Unknown proficiency level or label: {value!r}")
+
     def set_skill(self, user_id, skill_name, proficiency):
-        """Add the skill, or update its level if the user already has it."""
+        """Add the skill, or update its level (1..4 or label) if it exists."""
+        level = self.label_to_level(proficiency)
         with self._connect() as conn:
             conn.execute("""
                 INSERT INTO skills (user_id, skill_name, proficiency)
                 VALUES (?, ?, ?)
                 ON CONFLICT(user_id, skill_name)
                 DO UPDATE SET proficiency = excluded.proficiency
-            """, (user_id, skill_name.strip(), proficiency))
+            """, (user_id, skill_name.strip(), level))
 
     def for_user(self, user_id):
         """
@@ -527,7 +893,7 @@ class TimeAvailabilityDB(Database):
  
     # Reject rows that overlap or touch another row of the same (user, weekday).
     # add_slot() deletes those rows first, so it never trips this.
-    _TRIGGERS = (
+    triggers = (
         """
         CREATE TRIGGER IF NOT EXISTS availabilities_no_overlap_ins
         BEFORE INSERT ON availabilities
@@ -555,25 +921,14 @@ class TimeAvailabilityDB(Database):
         """,
     )
  
-    def _init_db(self):
-        super()._init_db()
+    def _merge_and_insert_slot(self, user_id, day: int, start: str, end: str):
         with self._connect() as conn:
-            for trigger in self._TRIGGERS:
-                conn.execute(trigger)
-
-    # Use add_slot() instead of insert() when dealing with AvailabilityDB
-    def add_slot(self, user_id, weekday, start_time, end_time):
-        day = int(_coerce_weekday(weekday))
-        start, end = _validate_slot(start_time, end_time)
- 
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")   # take the write lock before reading
             touching = conn.execute("""
                 SELECT id, start_time, end_time FROM availabilities
                 WHERE user_id = ? AND weekday = ?
                   AND start_time <= ? AND end_time >= ?
             """, (user_id, day, end, start)).fetchall()
- 
+
             if touching:
                 start = min([start] + [r["start_time"] for r in touching])
                 end = max([end] + [r["end_time"] for r in touching])
@@ -582,7 +937,7 @@ class TimeAvailabilityDB(Database):
                     f"DELETE FROM availabilities WHERE id IN ({marks})",
                     [r["id"] for r in touching],
                 )
- 
+
             cur = conn.execute(
                 "INSERT INTO availabilities "
                 "(user_id, weekday, start_time, end_time) VALUES (?, ?, ?, ?)",
@@ -590,6 +945,23 @@ class TimeAvailabilityDB(Database):
             )
             return {"id": cur.lastrowid, "user_id": user_id, "weekday": day,
                     "start_time": start, "end_time": end}
+
+    # Use add_slot() instead of insert() when dealing with AvailabilityDB
+    def add_slot(self, user_id, weekday, start_time, end_time):
+        """
+        Insert a weekly slot, merging touching/overlapping slots.
+        Retries once on DB_CONSTRAINT_ERRORS if a concurrent insert trips the
+        overlap trigger between the read and insert.
+        """
+        day = int(_coerce_weekday(weekday))
+        start, end = _validate_slot(start_time, end_time)
+
+        try:
+            return self._merge_and_insert_slot(user_id, day, start, end)
+        except DB_CONSTRAINT_ERRORS as exc:
+            if not _is_constraint_error(exc):
+                raise
+            return self._merge_and_insert_slot(user_id, day, start, end)
  
     def clear_user(self, user_id):
         with self._connect() as conn:
@@ -664,19 +1036,73 @@ class TimeAvailabilityDB(Database):
 class TeamDB(Database):
     table_name = "teams"
     schema = """
-        id             INTEGER PRIMARY KEY AUTOINCREMENT,
-        competition_id INTEGER NOT NULL
-                       REFERENCES competitions(id) ON DELETE CASCADE,
-        name           TEXT NOT NULL,
-        created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        competition_id    INTEGER NOT NULL
+                          REFERENCES competitions(id) ON DELETE CASCADE,
+        name              TEXT NOT NULL,
+        created_by        INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        contact           TEXT,
+        max_size_override INTEGER,
+        created_at        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         UNIQUE (competition_id, name)
     """
 
-    def create(self, competition_id, name):
-        return self.insert(competition_id=competition_id, name=name.strip())
+    def create(self, competition_id, name, created_by=None,
+               contact=None, max_size_override=None):
+        return self.insert(
+            competition_id=competition_id,
+            name=name.strip(),
+            created_by=created_by,
+            contact=(contact or "").strip() or None,
+            max_size_override=max_size_override,
+        )
 
     def for_competition(self, competition_id):
         return self.find(competition_id=competition_id)
+
+
+# --------------------------------------------------------------------------
+# team_roles_needed  (open roles per team)
+# --------------------------------------------------------------------------
+class TeamRoleDB(Database):
+    table_name = "team_roles_needed"
+    schema = """
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        team_id   INTEGER NOT NULL
+                  REFERENCES teams(id) ON DELETE CASCADE,
+        role_name TEXT NOT NULL,
+        is_filled INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (team_id, role_name)
+    """
+
+    def add_role(self, team_id, role_name: str):
+        clean = role_name.strip()
+        if not clean:
+            raise ValueError("role_name cannot be empty")
+        return self.insert(team_id=team_id, role_name=clean)
+
+    def mark_filled(self, team_id, role_name: str, is_filled: bool = True):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE team_roles_needed SET is_filled = ? "
+                "WHERE team_id = ? AND role_name = ?",
+                (1 if is_filled else 0, team_id, role_name.strip()),
+            )
+            return cur.rowcount > 0
+
+    def list_for_team(self, team_id, only_open: bool = False):
+        if only_open:
+            return self.find(team_id=team_id, is_filled=0)
+        return self.find(team_id=team_id)
+
+    def remove_role(self, team_id, role_name: str):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM team_roles_needed "
+                "WHERE team_id = ? AND role_name = ?",
+                (team_id, role_name.strip()),
+            )
+            return cur.rowcount > 0
 
 
 # --------------------------------------------------------------------------
@@ -696,19 +1122,47 @@ class TeamMemberDB(Database):
     # participant_id is UNIQUE: a participant (user in ONE competition)
     # can only be in one team.
 
+    @staticmethod
+    def _fetch_team_and_check_cap(conn, team_id):
+        team = conn.execute("""
+            SELECT t.competition_id, t.max_size_override,
+                   c.min_team_size, c.team_size_range
+            FROM teams t JOIN competitions c ON c.id = t.competition_id
+            WHERE t.id = ?
+        """, (team_id,)).fetchone()
+        if team is None:
+            raise ValueError("Team not found")
+
+        cap = (
+            team["max_size_override"]
+            if team["max_size_override"] is not None
+            else team["min_team_size"] + team["team_size_range"]
+        )
+        size = conn.execute(
+            "SELECT COUNT(*) AS n FROM team_members WHERE team_id = ?",
+            (team_id,),
+        ).fetchone()["n"]
+        if size >= cap:
+            raise ValueError("Team is full")
+        return team
+
+    @staticmethod
+    def _insert_member_row(conn, team_id, participant_id, role):
+        conn.execute(
+            "INSERT INTO team_members (team_id, participant_id, role) "
+            "VALUES (?, ?, ?)", (team_id, participant_id, role))
+        conn.execute(
+            "UPDATE participants SET is_in_team = 1 WHERE id = ?",
+            (participant_id,))
+
     def add_member(self, team_id, participant_id, role="member"):
         """
         Adds the member and flags participants.is_in_team in ONE transaction.
+        Enforces teams.max_size_override or competition max_team_size.
         Raises ValueError if the team is full or the competitions differ.
         """
         with self._connect() as conn:
-            team = conn.execute("""
-                SELECT t.competition_id, c.min_team_size, c.team_size_range
-                FROM teams t JOIN competitions c ON c.id = t.competition_id
-                WHERE t.id = ?
-            """, (team_id,)).fetchone()
-            if team is None:
-                raise ValueError("Team not found")
+            team = self._fetch_team_and_check_cap(conn, team_id)
 
             part = conn.execute(
                 "SELECT competition_id FROM participants WHERE id = ?",
@@ -717,19 +1171,26 @@ class TeamMemberDB(Database):
             if part is None or part["competition_id"] != team["competition_id"]:
                 raise ValueError("Participant is not in this team's competition")
 
-            size = conn.execute(
-                "SELECT COUNT(*) AS n FROM team_members WHERE team_id = ?",
-                (team_id,),
-            ).fetchone()["n"]
-            if size >= team["min_team_size"] + team["team_size_range"]:
-                raise ValueError("Team is full")
+            self._insert_member_row(conn, team_id, participant_id, role)
+
+    def add_user(self, team_id, user_id, role="member"):
+        """
+        Atomically ensure a participants row exists (INSERT OR IGNORE),
+        enforce team capacity, add to team_members, and set is_in_team = 1.
+        """
+        with self._connect() as conn:
+            team = self._fetch_team_and_check_cap(conn, team_id)
+            comp_id = team["competition_id"]
 
             conn.execute(
-                "INSERT INTO team_members (team_id, participant_id, role) "
-                "VALUES (?, ?, ?)", (team_id, participant_id, role))
-            conn.execute(
-                "UPDATE participants SET is_in_team = 1 WHERE id = ?",
-                (participant_id,))
+                "INSERT OR IGNORE INTO participants (user_id, competition_id) "
+                "VALUES (?, ?)", (user_id, comp_id))
+            part = conn.execute(
+                "SELECT id FROM participants WHERE user_id = ? AND competition_id = ?",
+                (user_id, comp_id),
+            ).fetchone()
+            self._insert_member_row(conn, team_id, part["id"], role)
+            return part["id"]
 
     def remove_member(self, participant_id):
         with self._connect() as conn:
@@ -772,27 +1233,53 @@ class TeamMemberDB(Database):
 def init_all(cfg) -> dict:
     """
     Parents first, children after (foreign keys point at the parents).
+    Builds every table object without touching the database, then creates all
+    tables and triggers in ONE connection / ONE script.
 
         @st.cache_resource
         def get_dbs():
             return init_all(load_settings())
     """
-    users = UserDB(cfg)
-    competitions = CompetitionDB(cfg)
-    participants = ParticipantDB(cfg)
-    skills = SkillDB(cfg)
-    availability = TimeAvailabilityDB(cfg)
-    teams = TeamDB(cfg)
-    team_members = TeamMemberDB(cfg)
-    return {
-        "users": users,
-        "competitions": competitions,
-        "participants": participants,
-        "skills": skills,
-        "availability": availability,
-        "teams": teams,
-        "team_members": team_members,
+    dbs = {
+        "users":              UserDB(cfg, auto_init=False),
+        "competitions":       CompetitionDB(cfg, auto_init=False),
+        "competition_roles":  CompetitionRoleDB(cfg, auto_init=False),
+        "competition_skills": CompetitionSkillDB(cfg, auto_init=False),
+        "participants":       ParticipantDB(cfg, auto_init=False),
+        "skills":             SkillDB(cfg, auto_init=False),
+        "availability":       TimeAvailabilityDB(cfg, auto_init=False),
+        "teams":              TeamDB(cfg, auto_init=False),
+        "team_roles":         TeamRoleDB(cfg, auto_init=False),
+        "team_members":       TeamMemberDB(cfg, auto_init=False),
     }
+
+    statements = [stmt for db in dbs.values() for stmt in db.ddl_statements()]
+    script = ";\n".join(s.strip().rstrip(";") for s in statements) + ";"
+
+    first = next(iter(dbs.values()))
+    with first._connect() as conn:          # one batch; sync() runs once on exit
+        conn.executescript(script)
+
+    for db in dbs.values():                 # no-op unless required_columns is set
+        if db.required_columns:
+            db._sync_columns()
+    return dbs
+
+
+def reset_all(cfg, allow_reset: bool = False) -> dict:
+    """
+    DEV/TEST ONLY: drop every table, then rebuild with init_all().
+    Refuses to run unless allow_reset=True, so it can't wipe data by accident.
+    """
+    if not allow_reset:
+        raise RuntimeError(
+            "reset_all() drops all tables; pass allow_reset=True to confirm.")
+    dbs = init_all(cfg)
+    first = next(iter(dbs.values()))
+    with first._connect() as conn:
+        for db in reversed(list(dbs.values())):      # children before parents
+            conn.execute(f"DROP TABLE IF EXISTS {db.table_name}")
+    return init_all(cfg)
 
 
 # TODO(@hariszidan-ui): build the data
@@ -802,9 +1289,14 @@ if __name__ == "__main__":
     demo_cfg = {"database": {"path": "data/demo_test.db"}}
     dbs = init_all(demo_cfg)
 
-    uid = dbs["users"].register("ada", "Ada", email="ada@example.com")
+    uid = dbs["users"].register(
+        "ada@example.com", "secret123", display_name="Ada", username="ada"
+    )
     cid = dbs["competitions"].insert(
-        name="Hack Night", registration_deadline="2099-01-01 00:00:00")
+        title="Hack Night",
+        category="Hackathon",
+        registration_deadline="2099-01-01 00:00:00",
+    )
     pid = dbs["participants"].join(uid, cid)
     dbs["skills"].set_skill(uid, "python", 3)
     dbs["availability"].add_slot(uid, 0, "18:00", "21:00")
