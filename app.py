@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 import tomllib
 from matching import compute_match_breakdown, compute_match_score
-from models import init_all
+from db import init_all
 
 BASE_DIR = Path(__file__).parent
 with open(BASE_DIR / "settings.toml", "rb") as f:
