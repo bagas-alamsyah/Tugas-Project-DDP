@@ -35,15 +35,18 @@ A web app that helps university students find teammates for competitions (hackat
 ```
 Tugas-Project-DDP/
 ├── README.md
+├── pyproject.toml
 ├── requirements.txt
-├── settings.toml       # Application & database settings
+├── settings.toml           # Application & database settings
 ├── .gitignore
-├── app.py              # Streamlit app (UI and page flow)
-├── models.py           # SQLite tables and queries: User, Skill, Competition, Team
-├── matching.py         # Matching score logic (core feature)
-├── matching_test.py    # Tests for the scoring function
+├── app.py                  # Streamlit entrypoint & view/page router
+├── matching.py             # Matching score logic (core feature)
+├── src/
+│   ├── db/                 # SQLite / Turso database layer
+│   ├── services/           # DB-to-UI data bridge & seeder
+│   └── ui/                 # Constants, CSS styles, and modular pages
+├── tests/                  # Pytest test suite
 └── data/
-    └── competitions.csv  # Seed data for competitions
 ```
 
 ## How Matching Works
@@ -76,7 +79,7 @@ Then open http://localhost:8501
 ## Running Tests
 
 ```
-python -m pytest matching_test.py
+python -m pytest
 ```
 
 ## Contributing

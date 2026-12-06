@@ -1,6 +1,4 @@
-﻿import base64
-from html import escape as esc
-import inspect
+﻿from html import escape as esc
 from pathlib import Path
 import sys
 import tomllib
@@ -12,37 +10,9 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from db import init_all
-from matching import compute_match_breakdown, compute_match_score
 from services.data_bridge import ensure_app_columns, seed_competitions_if_empty
-from ui.constants import (
-    AVATAR_PORTRAITS,
-    BG_PHOTOS,
-    CAT_OPTS,
-    DEFAULT_USER_PROFILE,
-    LEVEL_OPTS,
-    LEVEL_WEIGHTS,
-    PAGES,
-    ROLE_OPTS,
-    SEED_COMPETITIONS,
-    SKILL_OPTS,
-    TIME_SLOT_OPTS,
-    VIBE_COMP_OPTS,
-    VIBE_USER_OPTS,
-    auto_detect_comp_specs,
-    find_existing_competition,
-    load_initial_competitions,
-)
-from ui.styles import (
-    avatar,
-    badges,
-    html,
-    initials_of,
-    inject_styles,
-    safe_url,
-    set_view,
-    skill_level_badges,
-    vibe_badge,
-)
+from ui.constants import BG_PHOTOS, DEFAULT_USER_PROFILE, PAGES
+from ui.styles import avatar, html, inject_styles, set_view
 from ui.pages.auth import render_login, render_signup
 from ui.pages.competitions import render_competitions
 from ui.pages.landing import render_landing
@@ -100,16 +70,12 @@ if not st.session_state.get("_db_bootstrapped"):
 
 # 1. State Initialization
 st.session_state.setdefault("view", "landing")  # "landing" | "login" | "signup" | "app"
-st.session_state.setdefault("accounts", {})
 st.session_state.setdefault("current_user_id", None)
 st.session_state.setdefault("current_account", "")
 st.session_state.setdefault("active_page", "Profil")
 st.session_state.setdefault("selected_comp", "Semua Kompetisi")
 st.session_state.setdefault("team_target_comp", "")
 st.session_state.setdefault("user_profile", dict(DEFAULT_USER_PROFILE))
-st.session_state.setdefault("competitions", load_initial_competitions())
-st.session_state.setdefault("candidates", [])
-st.session_state.setdefault("teams", [])
 
 # 2. Architectural CSS + Scroll-Driven Animations
 curr_view = st.session_state.view
