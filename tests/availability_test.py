@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from models import (
+from db import (
     DB_CONSTRAINT_ERRORS,
     Weekday,
     _coerce_weekday,

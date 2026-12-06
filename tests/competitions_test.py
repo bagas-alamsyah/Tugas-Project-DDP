@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from models import (
+from db import (
     CompetitionDB,
     DB_CONSTRAINT_ERRORS,
     _is_constraint_error,

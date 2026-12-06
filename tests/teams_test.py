@@ -1,6 +1,6 @@
 import pytest
 
-from models import DB_CONSTRAINT_ERRORS
+from db import DB_CONSTRAINT_ERRORS
 
 
 class TestTeamAndMembership:

@@ -1,6 +1,6 @@
 import pytest
 
-from models import (
+from db import (
     ColumnExistError,
     _resolve_connection,
     _try_get_db_config,

@@ -1282,8 +1282,6 @@ def reset_all(cfg, allow_reset: bool = False) -> dict:
     return init_all(cfg)
 
 
-# TODO(@hariszidan-ui): build the data
-# TODO(@hariszidan-ui): run test
 if __name__ == "__main__":
     # Quick smoke test using a throwaway database
     demo_cfg = {"database": {"path": "data/demo_test.db"}}

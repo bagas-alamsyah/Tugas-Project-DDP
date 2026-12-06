@@ -1,6 +1,6 @@
 import pytest
 
-from models import (
+from db import (
     DB_CONSTRAINT_ERRORS,
     SkillDB,
     UserDB,

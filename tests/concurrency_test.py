@@ -3,7 +3,7 @@ import threading
 
 import pytest
 
-from models import Weekday, _is_constraint_error
+from db import Weekday, _is_constraint_error
 
 WAVE_SIZES = (4, 8, 16, 8, 4)
 
