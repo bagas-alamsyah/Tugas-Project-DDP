@@ -1,0 +1,198 @@
+"""Application constants, seed catalogs, and competition helper utilities."""
+from pathlib import Path
+import pandas as pd
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+
+SKILL_OPTS = [
+    "Python", "Machine Learning", "UI/UX", "Frontend/Web",
+    "Business Analysis", "Finance", "Public Speaking", "Pitching",
+    "Backend", "Cyber Security",
+]
+ROLE_OPTS = [
+    "Software / Fullstack Developer", "Frontend Developer", "Backend Developer",
+    "UI/UX Designer", "Data / ML Engineer", "Business Analyst", "Product & Pitcher",
+]
+CAT_OPTS = ["Hackathon", "Business Case", "UI/UX Design", "Data Science", "Competitive Programming"]
+LEVEL_OPTS = ["Pemula", "Menengah", "Mahir"]
+LEVEL_WEIGHTS = {"Pemula": 0.6, "Menengah": 0.8, "Mahir": 1.0}
+VIBE_USER_OPTS = ["Boleh Vibe Coding (AI-Assisted)", "No-AI / Coding Manual", "Fleksibel"]
+VIBE_COMP_OPTS = ["Boleh Vibe Coding", "No-AI / Manual Only"]
+TIME_SLOT_OPTS = [
+    "Senin–Jumat Sore (15:00–18:00)",
+    "Senin–Jumat Malam (18:00–22:00)",
+    "Sabtu–Minggu Pagi–Siang (09:00–15:00)",
+    "Sabtu–Minggu Sore–Malam (15:00–22:00)",
+    "Fleksibel Setiap Hari",
+]
+PAGES = ["Profil", "Kompetisi", "Rekomendasi", "Tim Saya"]
+
+DEFAULT_USER_PROFILE = {
+    "name": "", "major": "", "year": 2026, "campus": "",
+    "role": "Software / Fullstack Developer", "skills": [], "skill_levels": {},
+    "level": "Menengah", "vibe_pref": "Fleksibel",
+    "availability": "", "availability_slots": [],
+    "contact": "", "portfolio": "", "photo": "",
+}
+
+AVATAR_PORTRAITS = [
+    "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80",
+    "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&w=300&q=80",
+    "https://images.unsplash.com/photo-1517841905240-472988babdf9?auto=format&fit=crop&w=300&q=80",
+    "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=300&q=80",
+    "https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&w=300&q=80",
+    "https://images.unsplash.com/photo-1524504388940-b1c1722653e1?auto=format&fit=crop&w=300&q=80",
+]
+
+BG_PHOTOS = {
+    "auth": "https://images.unsplash.com/photo-1504384308090-c894fdcc538d?auto=format&fit=crop&w=2000&q=85",
+    "Profil": "https://images.unsplash.com/photo-1517245386807-bb43f82c33c4?auto=format&fit=crop&w=1920&q=85",
+    "Kompetisi": "https://images.unsplash.com/photo-1519389950473-47ba0277781c?auto=format&fit=crop&w=1920&q=85",
+    "Rekomendasi": "https://images.unsplash.com/photo-1523240795612-9a054b0db644?auto=format&fit=crop&w=1920&q=85",
+    "Tim Saya": "https://images.unsplash.com/photo-1522202176988-66273c2fd55f?auto=format&fit=crop&w=1920&q=85",
+}
+
+SEED_COMPETITIONS = [
+    {
+        "title": "GEMASTIK XIX — Pengembangan Perangkat Lunak",
+        "category": "Hackathon",
+        "organizer": "Puspresnas Kemendikbudristek",
+        "deadline": "2026-12-18",
+        "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
+        "roles_needed": ["Software / Fullstack Developer", "UI/UX Designer", "Product & Pitcher"],
+        "required_skills": ["Python", "Frontend/Web", "Backend", "UI/UX"],
+    },
+    {
+        "title": "COMPFEST 18 — Data Science & AI Datathon",
+        "category": "Data Science",
+        "organizer": "Fasilkom Universitas Indonesia",
+        "deadline": "2026-12-10",
+        "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
+        "roles_needed": ["Data / ML Engineer", "Business Analyst", "Backend Developer"],
+        "required_skills": ["Python", "Machine Learning", "Business Analysis"],
+    },
+    {
+        "title": "ARKAVIDIA 10.0 — Hackvidia Software Sprint",
+        "category": "Hackathon",
+        "organizer": "HMIF Institut Teknologi Bandung",
+        "deadline": "2027-01-14",
+        "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
+        "roles_needed": ["Frontend Developer", "Backend Developer", "Product & Pitcher"],
+        "required_skills": ["Frontend/Web", "Backend", "Pitching"],
+    },
+    {
+        "title": "FIND IT! 2026 — UI/UX Product Design Challenge",
+        "category": "UI/UX Design",
+        "organizer": "DTETI Universitas Gadjah Mada",
+        "deadline": "2027-01-22",
+        "team_size": 3,
+        "vibe_policy": "Boleh Vibe Coding",
+        "roles_needed": ["UI/UX Designer", "Frontend Developer", "Product & Pitcher"],
+        "required_skills": ["UI/UX", "Frontend/Web", "Public Speaking", "Pitching"],
+    },
+    {
+        "title": "National Business Case Competition (NBCC)",
+        "category": "Business Case",
+        "organizer": "FEB Universitas Indonesia",
+        "deadline": "2026-12-28",
+        "team_size": 3,
+        "vibe_policy": "No-AI / Manual Only",
+        "roles_needed": ["Business Analyst", "Product & Pitcher"],
+        "required_skills": ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
+    },
+    {
+        "title": "HOLOGY 8.0 — Competitive Programming & CTF",
+        "category": "Competitive Programming",
+        "organizer": "Filkom Universitas Brawijaya",
+        "deadline": "2027-02-05",
+        "team_size": 3,
+        "vibe_policy": "No-AI / Manual Only",
+        "roles_needed": ["Backend Developer", "Software / Fullstack Developer"],
+        "required_skills": ["Python", "Backend", "Cyber Security"],
+    },
+]
+
+
+def load_initial_competitions() -> list:
+    """Load seed competitions from data/competitions.csv if available, merged with built-in catalog."""
+    loaded = []
+    csv_path = BASE_DIR / "data" / "competitions.csv"
+    if csv_path.exists():
+        try:
+            df = pd.read_csv(csv_path)
+            for _, row in df.iterrows():
+                t_val = str(row.get("title") or row.get("name") or "").strip()
+                if not t_val:
+                    continue
+                r_raw = str(row.get("roles_needed", ""))
+                s_raw = str(row.get("required_skills", ""))
+                loaded.append({
+                    "title": t_val,
+                    "category": str(row.get("category", "Hackathon")).strip() or "Hackathon",
+                    "organizer": str(row.get("organizer", "Universitas / Nasional")).strip(),
+                    "deadline": str(row.get("deadline") or row.get("registration_deadline") or "2026-12-31")[:10],
+                    "team_size": int(row.get("team_size") or row.get("min_team_size") or 3),
+                    "vibe_policy": str(row.get("vibe_policy", "Boleh Vibe Coding")).strip() or "Boleh Vibe Coding",
+                    "roles_needed": [x.strip() for x in r_raw.split(";") if x.strip()] if r_raw and r_raw != "nan" else [ROLE_OPTS[0], ROLE_OPTS[3]],
+                    "required_skills": [x.strip() for x in s_raw.split(";") if x.strip()] if s_raw and s_raw != "nan" else ["Python", "UI/UX"],
+                })
+        except Exception:
+            pass
+    existing_titles = {c["title"].lower() for c in loaded}
+    for sc in SEED_COMPETITIONS:
+        if sc["title"].lower() not in existing_titles:
+            loaded.append(dict(sc))
+    return loaded
+
+
+def find_existing_competition(query: str, comps: list) -> dict | None:
+    """Return matching existing competition if query matches or closely overlaps an existing title."""
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    for c in comps:
+        if c["title"].strip().lower() == q:
+            return c
+    if len(q) >= 3:
+        for c in comps:
+            t_low = c["title"].strip().lower()
+            if q in t_low or t_low in q:
+                return c
+    return None
+
+
+def auto_detect_comp_specs(title_text: str) -> tuple[str, list, list]:
+    """Auto-detect competition category, roles_needed, and required_skills from title keywords."""
+    t = title_text.lower()
+    if any(k in t for k in ("data", "ai", "ml", "machine learning", "analytics", "datathon", "kaggle")):
+        return (
+            "Data Science",
+            ["Data / ML Engineer", "Business Analyst", "Backend Developer"],
+            ["Python", "Machine Learning", "Business Analysis"],
+        )
+    if any(k in t for k in ("ui", "ux", "design", "figma", "produk", "product", "prototype")):
+        return (
+            "UI/UX Design",
+            ["UI/UX Designer", "Frontend Developer", "Product & Pitcher"],
+            ["UI/UX", "Frontend/Web", "Pitching"],
+        )
+    if any(k in t for k in ("business", "case", "bcc", "bisnis", "finance", "marketing", "pitch", "management")):
+        return (
+            "Business Case",
+            ["Business Analyst", "Product & Pitcher"],
+            ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
+        )
+    if any(k in t for k in ("cp", "competitive", "ctf", "cyber", "security", "icpc", "algoritma")):
+        return (
+            "Competitive Programming",
+            ["Backend Developer", "Software / Fullstack Developer"],
+            ["Python", "Backend", "Cyber Security"],
+        )
+    return (
+        "Hackathon",
+        ["Software / Fullstack Developer", "UI/UX Designer", "Product & Pitcher"],
+        ["Python", "Frontend/Web", "Backend", "UI/UX"],
+    )
