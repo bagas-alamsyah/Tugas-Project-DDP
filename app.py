@@ -257,8 +257,7 @@ def safe_url(url: str) -> str:
     """Ensure a URL string starts with http:// or https://."""
     u = url.strip()
     return u if u.startswith(("http://", "https://")) else f"https://{u}"
-
-
+    
 
 # 3. Architectural CSS + Scroll-Driven Animations (Apple / ASUS Product Showcase Style)
 curr_view = st.session_state.view
