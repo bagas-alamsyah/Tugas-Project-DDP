@@ -1,11 +1,8 @@
 import pytest
 
-from db import (
-    ColumnExistError,
-    _resolve_connection,
-    _try_get_db_config,
-    reset_all,
-)
+from db import ColumnExistError, reset_all
+from db.connection import resolve_db_connection as _resolve_connection
+from utils.getter import get_db_config as _try_get_db_config
 
 
 class TestConfigAndInit:

@@ -5,7 +5,7 @@ import pytest
 from db import (
     CompetitionDB,
     DB_CONSTRAINT_ERRORS,
-    _is_constraint_error,
+    is_db_constraint_error as _is_constraint_error,
 )
 
 

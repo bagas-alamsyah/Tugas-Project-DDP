@@ -2,15 +2,12 @@ from datetime import date
 
 import pytest
 
-from db import (
-    DB_CONSTRAINT_ERRORS,
+from db import DB_CONSTRAINT_ERRORS, is_db_constraint_error as _is_constraint_error
+from db.tables.users import _intersect, _merge_intervals, _validate_slot
+from utils.time import (
     Weekday,
-    _coerce_weekday,
-    _intersect,
-    _is_constraint_error,
-    _merge_intervals,
-    _validate_slot,
-    _validate_time,
+    coerce_weekday as _coerce_weekday,
+    validate_time as _validate_time,
 )
 
 
