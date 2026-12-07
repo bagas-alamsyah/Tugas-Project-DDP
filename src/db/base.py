@@ -1,5 +1,6 @@
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import threading
 
 try:                                   # official package name
     import libsql
@@ -16,6 +17,21 @@ from db.connection import (
 )
 
 from db.errors import ColumnExistError
+
+_LOCAL_DB_LOCKS: dict[str, threading.RLock] = {}
+_LOCAL_DB_LOCKS_GUARD = threading.Lock()
+
+
+def _get_local_db_lock(db_path: str) -> threading.RLock:
+    """Return a re-entrant lock per resolved local SQLite path to avoid libsql GIL busy-wait deadlocks."""
+    key = str(Path(db_path).resolve())
+    with _LOCAL_DB_LOCKS_GUARD:
+        lock = _LOCAL_DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCAL_DB_LOCKS[key] = lock
+        return lock
+
 
 class Database:
     """
@@ -71,19 +87,21 @@ class Database:
 
     @contextmanager
     def _connect(self):
-        conn = ConnectionAdapter(self._open_raw())
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
-            yield conn
-            conn.commit()
-            # Embedded replica: push local writes to Turso after they commit.
-            if self._conn_cfg["is_replica"] and conn.wrote:
-                conn.sync()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        guard = _get_local_db_lock(self.path) if self._conn_cfg["is_local"] else nullcontext()
+        with guard:
+            conn = ConnectionAdapter(self._open_raw())
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                yield conn
+                conn.commit()
+                # Embedded replica: push local writes to Turso after they commit.
+                if self._conn_cfg["is_replica"] and conn.wrote:
+                    conn.sync()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     # ---- schema ----------------------------------------------------------
     @classmethod
