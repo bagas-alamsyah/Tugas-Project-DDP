@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "cari-teman-lomba"   
 version = "0.1.0.dev1"
 description = "Competition and team-matching platform"
-requires-python = ">=3.10"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "libsql~=0.1.11",
     "pandas~=3.1.2",
