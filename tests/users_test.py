@@ -4,7 +4,7 @@ from db import (
     DB_CONSTRAINT_ERRORS,
     SkillDB,
     UserDB,
-    _is_constraint_error,
+    is_db_constraint_error as _is_constraint_error,
 )
 
 
