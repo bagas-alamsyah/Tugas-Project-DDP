@@ -1,9 +1,12 @@
+import random
+import time
 import bcrypt
 
 from db.base import Database
 from db.errors import (
     DB_CONSTRAINT_ERRORS,
-    is_db_constraint_error
+    is_db_constraint_error,
+    is_transient_db_error,
 )
 
 from utils.time import (
@@ -114,12 +117,16 @@ class UserDB(Database):
         clean = (username or "").strip()
         if not clean:
             return None
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) ORDER BY id LIMIT 1",
-                (clean,),
-            ).fetchone()
-        return dict(row) if row else None
+
+        def _op():
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE LOWER(username) = LOWER(?) ORDER BY id LIMIT 1",
+                    (clean,),
+                ).fetchone()
+            return dict(row) if row else None
+
+        return self._run_with_retry(_op)
 
     def verify_password(self, email: str, plain_password: str) -> dict | None:
         """Return user dict if email exists and password matches, else None."""
@@ -189,13 +196,18 @@ class SkillDB(Database):
     def set_skill(self, user_id, skill_name, proficiency):
         """Add the skill, or update its level (1..4 or label) if it exists."""
         level = self.label_to_level(proficiency)
-        with self._connect() as conn:
-            conn.execute("""
-                INSERT INTO skills (user_id, skill_name, proficiency)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id, skill_name)
-                DO UPDATE SET proficiency = excluded.proficiency
-            """, (user_id, skill_name.strip(), level))
+        clean = skill_name.strip()
+
+        def _op():
+            with self._connect() as conn:
+                conn.execute("""
+                    INSERT INTO skills (user_id, skill_name, proficiency)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(user_id, skill_name)
+                    DO UPDATE SET proficiency = excluded.proficiency
+                """, (user_id, clean, level))
+
+        self._run_with_retry(_op)
 
     def for_user(self, user_id):
         """
@@ -214,22 +226,32 @@ class SkillDB(Database):
         return self.find(user_id=user_id)
 
     def remove_skill(self, user_id, skill_name):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM skills WHERE user_id = ? AND skill_name = ?",
-                (user_id, skill_name.strip()),
-            )
-            return cur.rowcount > 0
+        clean = skill_name.strip()
+
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM skills WHERE user_id = ? AND skill_name = ?",
+                    (user_id, clean),
+                )
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
     def users_with_skill(self, skill_name, min_level=1):
-        with self._connect() as conn:
-            rows = conn.execute("""
-                SELECT s.user_id, u.username, s.proficiency
-                FROM skills s JOIN users u ON u.id = s.user_id
-                WHERE s.skill_name = ? AND s.proficiency >= ?
-                ORDER BY s.proficiency DESC
-            """, (skill_name.strip(), min_level)).fetchall()
-        return [dict(r) for r in rows]
+        clean = skill_name.strip()
+
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute("""
+                    SELECT s.user_id, u.username, s.proficiency
+                    FROM skills s JOIN users u ON u.id = s.user_id
+                    WHERE s.skill_name = ? AND s.proficiency >= ?
+                    ORDER BY s.proficiency DESC
+                """, (clean, min_level)).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)
 
 
 # --------------------------------------------------------------------------
@@ -352,43 +374,57 @@ class TimeAvailabilityDB(Database):
     def add_slot(self, user_id, weekday, start_time, end_time):
         """
         Insert a weekly slot, merging touching/overlapping slots.
-        Retries once on DB_CONSTRAINT_ERRORS if a concurrent insert trips the
-        overlap trigger between the read and insert.
+        Retries with jittered backoff when concurrent inserts collide on the
+        overlap trigger or encounter transient remote Turso contention.
         """
         day = int(coerce_weekday(weekday))
         start, end = _validate_slot(start_time, end_time)
 
-        try:
-            return self._merge_and_insert_slot(user_id, day, start, end)
-        except DB_CONSTRAINT_ERRORS as exc:
-            if not is_db_constraint_error(exc):
-                raise
-            return self._merge_and_insert_slot(user_id, day, start, end)
+        max_attempts = 14
+        for attempt in range(max_attempts):
+            try:
+                return self._merge_and_insert_slot(user_id, day, start, end)
+            except Exception as exc:
+                retryable = is_db_constraint_error(exc) or is_transient_db_error(exc)
+                if attempt >= max_attempts - 1 or not retryable:
+                    raise
+                time.sleep(random.uniform(0.01, 0.035) * min(attempt + 1, 6))
  
     def clear_user(self, user_id):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM availabilities WHERE user_id = ?", (user_id,))
-            return cur.rowcount
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM availabilities WHERE user_id = ?", (user_id,))
+                return cur.rowcount
+
+        return self._run_with_retry(_op)
  
     def for_user(self, user_id):
-        with self._connect() as conn:
-            rows = conn.execute("""
-                SELECT * FROM availabilities
-                WHERE user_id = ? ORDER BY weekday, start_time
-            """, (user_id,)).fetchall()
-        return [dict(r) for r in rows]
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute("""
+                    SELECT * FROM availabilities
+                    WHERE user_id = ? ORDER BY weekday, start_time
+                """, (user_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)
  
     def _load_windows(self, user_ids):
         # {user_id: {weekday: [(start, end), ...]}}; re-merged in memory so rows
         # written before the triggers existed still give correct results.
         marks = ",".join("?" * len(user_ids))
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT user_id, weekday, start_time, end_time "
-                f"FROM availabilities WHERE user_id IN ({marks})",
-                list(user_ids),
-            ).fetchall()
+        ids_list = list(user_ids)
+
+        def _op():
+            with self._connect() as conn:
+                return conn.execute(
+                    f"SELECT user_id, weekday, start_time, end_time "
+                    f"FROM availabilities WHERE user_id IN ({marks})",
+                    ids_list,
+                ).fetchall()
+
+        rows = self._run_with_retry(_op)
  
         raw = {uid: {} for uid in user_ids}
         for r in rows:

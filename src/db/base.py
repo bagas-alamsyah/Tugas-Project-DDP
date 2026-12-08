@@ -1,6 +1,8 @@
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
+import random
 import threading
+import time
 
 try:                                   # official package name
     import libsql
@@ -16,7 +18,7 @@ from db.connection import (
     resolve_db_connection,
 )
 
-from db.errors import ColumnExistError
+from db.errors import ColumnExistError, is_transient_db_error
 
 _LOCAL_DB_LOCKS: dict[str, threading.RLock] = {}
 _LOCAL_DB_LOCKS_GUARD = threading.Lock()
@@ -65,6 +67,7 @@ class Database:
             raise ValueError(f"Invalid table name: {self.table_name}")
 
         self.columns = []
+        self._columns_lock = threading.Lock()
         if self._conn_cfg["is_local"]:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         if auto_init:
@@ -93,15 +96,35 @@ class Database:
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
                 yield conn
-                conn.commit()
+                if conn.wrote:
+                    conn.commit()
                 # Embedded replica: push local writes to Turso after they commit.
                 if self._conn_cfg["is_replica"] and conn.wrote:
                     conn.sync()
             except Exception:
-                conn.rollback()
+                # Over remote Hrana/Turso, read-only or server-aborted streams
+                # have no active transaction; never let rollback mask the real error.
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
                 raise
             finally:
-                conn.close()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _run_with_retry(self, fn, retries: int = 6):
+        """Execute fn(), retrying transient SQLite busy / remote Turso stream errors."""
+        for attempt in range(retries):
+            try:
+                return fn()
+            except Exception as exc:
+                if attempt >= retries - 1 or not is_transient_db_error(exc):
+                    raise
+                delay = min(0.6, 0.03 * (2 ** attempt)) + random.uniform(0.005, 0.035)
+                time.sleep(delay)
 
     # ---- schema ----------------------------------------------------------
     @classmethod
@@ -113,15 +136,21 @@ class Database:
     def _init_db(self):
         # No journal_mode pragma: WAL is a local-file concept and has no
         # meaning for Turso.
-        with self._connect() as conn:
-            for stmt in self.ddl_statements():
-                conn.execute(stmt)
+        def _op():
+            with self._connect() as conn:
+                for stmt in self.ddl_statements():
+                    conn.execute(stmt)
+
+        self._run_with_retry(_op)
 
     def _get_columns(self):
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"PRAGMA table_info({self.table_name})").fetchall()
-        self.columns = [r["name"] for r in rows]
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"PRAGMA table_info({self.table_name})").fetchall()
+            return [r["name"] for r in rows]
+
+        self.columns = self._run_with_retry(_op)
         return self.columns
 
     def new_column(self, column_name, data_type, constraints=""):
@@ -131,11 +160,14 @@ class Database:
             raise ColumnExistError(
                 f"Failed to append new column: duplicate column '{column_name}'")
 
-        with self._connect() as conn:
-            conn.execute(
-                f"ALTER TABLE {self.table_name} "
-                f"ADD COLUMN {column_name} {data_type} {constraints}"
-            )
+        def _op():
+            with self._connect() as conn:
+                conn.execute(
+                    f"ALTER TABLE {self.table_name} "
+                    f"ADD COLUMN {column_name} {data_type} {constraints}"
+                )
+
+        self._run_with_retry(_op)
         self._get_columns()
 
     def _sync_columns(self):
@@ -145,8 +177,10 @@ class Database:
                 self.new_column(name, typ, cons)
 
     def _check_columns(self, names):
-        if not self.columns:            # lazy: filled on first use after init_all
-            self._get_columns()
+        if not self.columns:            # lazy: filled once on first use after init_all
+            with self._columns_lock:
+                if not self.columns:
+                    self._get_columns()
         bad = set(names) - set(self.columns)
         if bad:
             raise ValueError(f"Unknown columns for {self.table_name}: {bad}")
@@ -157,17 +191,24 @@ class Database:
             id = int(id)
         except (TypeError, ValueError):
             return None
-        with self._connect() as conn:
-            row = conn.execute(
-                f"SELECT * FROM {self.table_name} WHERE id = ?", (id,)
-            ).fetchone()
-        return dict(row) if row else None
+
+        def _op():
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"SELECT * FROM {self.table_name} WHERE id = ?", (id,)
+                ).fetchone()
+            return dict(row) if row else None
+
+        return self._run_with_retry(_op)
 
     def all(self):
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM {self.table_name} ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM {self.table_name} ORDER BY id").fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)
 
     def find(self, **conditions):
         """find(user_id=3, is_active=1) -> list of dicts (AND-ed equality)."""
@@ -175,12 +216,17 @@ class Database:
             return self.all()
         self._check_columns(conditions)
         where = " AND ".join(f"{k} = ?" for k in conditions)
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM {self.table_name} WHERE {where} ORDER BY id",
-                tuple(conditions.values()),
-            ).fetchall()
-        return [dict(r) for r in rows]
+        vals = tuple(conditions.values())
+
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM {self.table_name} WHERE {where} ORDER BY id",
+                    vals,
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)
 
     def find_one(self, **conditions):
         rows = self.find(**conditions)
@@ -190,12 +236,17 @@ class Database:
         self._check_columns(fields)
         cols = ", ".join(fields)
         marks = ", ".join("?" * len(fields))
-        with self._connect() as conn:
-            cur = conn.execute(
-                f"INSERT INTO {self.table_name} ({cols}) VALUES ({marks})",
-                tuple(fields.values()),
-            )
-            return cur.lastrowid
+        vals = tuple(fields.values())
+
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    f"INSERT INTO {self.table_name} ({cols}) VALUES ({marks})",
+                    vals,
+                )
+                return cur.lastrowid
+
+        return self._run_with_retry(_op)
 
     def update(self, id, **fields):
         if not fields:
@@ -204,18 +255,26 @@ class Database:
         if "id" in fields:
             raise ValueError("Cannot update id")
         sets = ", ".join(f"{k} = ?" for k in fields)
-        with self._connect() as conn:
-            cur = conn.execute(
-                f"UPDATE {self.table_name} SET {sets} WHERE id = ?",
-                (*fields.values(), id),
-            )
-            return cur.rowcount > 0
+        vals = (*fields.values(), id)
+
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    f"UPDATE {self.table_name} SET {sets} WHERE id = ?",
+                    vals,
+                )
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
     def set(self, id, column_name, value):
         return self.update(id, **{column_name: value})
 
     def delete(self, id):
-        with self._connect() as conn:
-            cur = conn.execute(
-                f"DELETE FROM {self.table_name} WHERE id = ?", (id,))
-            return cur.rowcount > 0
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    f"DELETE FROM {self.table_name} WHERE id = ?", (id,))
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)

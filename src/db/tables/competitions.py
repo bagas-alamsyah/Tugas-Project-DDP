@@ -81,22 +81,28 @@ class CompetitionDB(Database):
 
     def get_open_competition(self):
         """Open and before the deadline (both stored as UTC 'YYYY-MM-DD HH:MM:SS')."""
-        with self._connect() as conn:
-            rows = conn.execute("""
-                SELECT * FROM competitions
-                WHERE is_open = 1 AND registration_deadline > CURRENT_TIMESTAMP
-                ORDER BY registration_deadline
-            """).fetchall()
-        return [dict(r) for r in rows]
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute("""
+                    SELECT * FROM competitions
+                    WHERE is_open = 1 AND registration_deadline > CURRENT_TIMESTAMP
+                    ORDER BY registration_deadline
+                """).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)
 
     def can_register(self, competition_id):
-        with self._connect() as conn:
-            row = conn.execute("""
-                SELECT 1 FROM competitions
-                WHERE id = ? AND is_open = 1
-                  AND registration_deadline > CURRENT_TIMESTAMP
-            """, (competition_id,)).fetchone()
-        return row is not None
+        def _op():
+            with self._connect() as conn:
+                row = conn.execute("""
+                    SELECT 1 FROM competitions
+                    WHERE id = ? AND is_open = 1
+                      AND registration_deadline > CURRENT_TIMESTAMP
+                """, (competition_id,)).fetchone()
+            return row is not None
+
+        return self._run_with_retry(_op)
 
     def close(self, competition_id):
         return self.set(competition_id, "is_open", 0)
@@ -124,13 +130,18 @@ class CompetitionRoleDB(Database):
         return self.find(competition_id=competition_id)
 
     def remove_role(self, competition_id, role_name: str):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM competition_roles "
-                "WHERE competition_id = ? AND role_name = ?",
-                (competition_id, role_name.strip()),
-            )
-            return cur.rowcount > 0
+        clean = role_name.strip()
+
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM competition_roles "
+                    "WHERE competition_id = ? AND role_name = ?",
+                    (competition_id, clean),
+                )
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
 class CompetitionSkillDB(Database):
     table_name = "competition_skills"
@@ -148,25 +159,35 @@ class CompetitionSkillDB(Database):
         clean = skill_name.strip()
         if not clean:
             raise ValueError("skill_name cannot be empty")
-        with self._connect() as conn:
-            conn.execute("""
-                INSERT INTO competition_skills (competition_id, skill_name, min_proficiency)
-                VALUES (?, ?, ?)
-                ON CONFLICT(competition_id, skill_name) DO UPDATE SET
-                    min_proficiency = excluded.min_proficiency
-            """, (competition_id, clean, int(min_proficiency)))
+        prof = int(min_proficiency)
+
+        def _op():
+            with self._connect() as conn:
+                conn.execute("""
+                    INSERT INTO competition_skills (competition_id, skill_name, min_proficiency)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(competition_id, skill_name) DO UPDATE SET
+                        min_proficiency = excluded.min_proficiency
+                """, (competition_id, clean, prof))
+
+        self._run_with_retry(_op)
 
     def list_for_competition(self, competition_id):
         return self.find(competition_id=competition_id)
 
     def remove_skill(self, competition_id, skill_name: str):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM competition_skills "
-                "WHERE competition_id = ? AND skill_name = ?",
-                (competition_id, skill_name.strip()),
-            )
-            return cur.rowcount > 0
+        clean = skill_name.strip()
+
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM competition_skills "
+                    "WHERE competition_id = ? AND skill_name = ?",
+                    (competition_id, clean),
+                )
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
 # --------------------------------------------------------------------------
 # participants  (link: user <-> competition)
@@ -189,12 +210,15 @@ class ParticipantDB(Database):
         return self.insert(user_id=user_id, competition_id=competition_id)
 
     def leave(self, user_id, competition_id):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM participants WHERE user_id = ? AND competition_id = ?",
-                (user_id, competition_id),
-            )
-            return cur.rowcount > 0
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM participants WHERE user_id = ? AND competition_id = ?",
+                    (user_id, competition_id),
+                )
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
     def is_joined(self, user_id, competition_id):
         return self.find_one(user_id=user_id,
@@ -211,17 +235,24 @@ class ParticipantDB(Database):
         """
         if only_unteamed:
             query += " AND p.is_in_team = 0"
-        with self._connect() as conn:
-            rows = conn.execute(query + " ORDER BY p.id",
-                                (competition_id,)).fetchall()
-        return [dict(r) for r in rows]
+
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute(query + " ORDER BY p.id",
+                                    (competition_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)
 
     def competitions_of_user(self, user_id):
-        with self._connect() as conn:
-            rows = conn.execute("""
-                SELECT c.* FROM competitions c
-                JOIN participants p ON p.competition_id = c.id
-                WHERE p.user_id = ?
-                ORDER BY c.registration_deadline
-            """, (user_id,)).fetchall()
-        return [dict(r) for r in rows]
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute("""
+                    SELECT c.* FROM competitions c
+                    JOIN participants p ON p.competition_id = c.id
+                    WHERE p.user_id = ?
+                    ORDER BY c.registration_deadline
+                """, (user_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)

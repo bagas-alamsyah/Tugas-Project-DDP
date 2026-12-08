@@ -40,3 +40,31 @@ def is_db_constraint_error(exc: BaseException) -> bool:
         )
     )
 
+
+def is_transient_db_error(exc: BaseException) -> bool:
+    """Return True if exc is a transient SQLite lock or remote Turso/Hrana stream error worth retrying."""
+    if is_db_constraint_error(exc):
+        return False
+    if not isinstance(exc, (*DB_CONSTRAINT_ERRORS, OSError, TimeoutError)):
+        return False
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "sqlite_busy",
+            "database is locked",
+            "database table is locked",
+            "retry the transaction",
+            "interactive transaction was rolled back",
+            "stream not found",
+            "stream was idle",
+            "cannot rollback - no transaction is active",
+            "timed out",
+            "connection reset",
+            "status=429",
+            "status=502",
+            "status=503",
+            "status=504",
+        )
+    )
+

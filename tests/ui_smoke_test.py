@@ -15,8 +15,13 @@ from services.data_bridge import (
     save_user_profile,
     seed_competitions_if_empty,
 )
-from ui.constants import BG_PHOTOS
-from ui.pages.auth import render_login, render_signup
+from ui.constants import BG_PHOTOS, auto_detect_comp_specs, classify_competition_match
+from ui.pages.auth import (
+    authenticate_email_login,
+    render_login,
+    render_signup,
+    validate_signup_inputs,
+)
 from ui.pages.competitions import render_competitions
 from ui.pages.landing import render_landing
 from ui.pages.profile import render_profile
@@ -171,3 +176,53 @@ def test_demo_candidates_disappear_once_real_candidate_exists(dbs):
     cands_after, using_demo_after = resolve_recommendation_candidates(dbs, u1, "User Satu")
     assert using_demo_after is False
     assert [c["name"] for c in cands_after] == ["User Dua"]
+
+
+def test_email_only_login_and_signup_password_confirmation(dbs):
+    users = dbs["users"]
+    u1 = users.register("demo@ui.ac.id", "secret123", display_name="Demo UI")
+    u2 = users.register("demo@gmail.com", "secret123", display_name="Demo Gmail")
+    assert u1 != u2
+
+    # Username-based login is rejected so two accounts sharing the 'demo' prefix never collide
+    user_by_name, err_name = authenticate_email_login(users, "demo", "secret123")
+    assert user_by_name is None
+    assert err_name is not None and "email" in err_name.lower()
+
+    # Each account logs in unambiguously via its own email
+    v1, e1 = authenticate_email_login(users, "DEMO@ui.ac.id", "secret123")
+    v2, e2 = authenticate_email_login(users, "demo@gmail.com", "secret123")
+    assert e1 is None and v1["id"] == u1
+    assert e2 is None and v2["id"] == u2
+
+    # Sign Up password confirmation catches mismatches and missing confirmation
+    assert validate_signup_inputs(users, "Haris", "haris@ui.ac.id", "secret123", "") is not None
+    err_mismatch = validate_signup_inputs(users, "Haris", "haris@ui.ac.id", "secret123", "secret124")
+    assert err_mismatch == "Konfirmasi kata sandi tidak cocok."
+    assert validate_signup_inputs(users, "Haris", "haris@ui.ac.id", "secret123", "secret123") is None
+
+
+def test_competition_match_classification_and_keyword_boundaries():
+    sample_comps = [
+        {"title": "ICAIC"},
+        {"title": "GEMASTIK XIX — Pengembangan Perangkat Lunak"},
+    ]
+    # Exact match blocks duplicate creation
+    matched_exact, is_exact = classify_competition_match("  icaic ", sample_comps)
+    assert matched_exact["title"] == "ICAIC"
+    assert is_exact is True
+
+    # Similar / multi-track branch matches as suggestion ONLY (is_exact is False so form stays open)
+    matched_sim, is_exact_sim = classify_competition_match("ICAIC 2027 — Business Case", sample_comps)
+    assert matched_sim["title"] == "ICAIC"
+    assert is_exact_sim is False
+
+    matched_gema, is_exact_gema = classify_competition_match("gemastik", sample_comps)
+    assert matched_gema["title"].startswith("GEMASTIK")
+    assert is_exact_gema is False
+
+    # Word-boundary short acronym detection prevents 'ai' inside 'Desain' or 'ICAIC' from misfiring
+    assert auto_detect_comp_specs("Lomba Desain Produk Nasional")[0] == "UI/UX Design"
+    assert auto_detect_comp_specs("ICAIC")[0] == "Hackathon"
+    assert auto_detect_comp_specs("Garuda AI Datathon")[0] == "Data Science"
+    assert auto_detect_comp_specs("Hology CTF Nasional")[0] == "Competitive Programming"

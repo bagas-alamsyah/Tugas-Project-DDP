@@ -52,13 +52,19 @@ class TeamRoleDB(Database):
         return self.insert(team_id=team_id, role_name=clean)
 
     def mark_filled(self, team_id, role_name: str, is_filled: bool = True):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE team_roles_needed SET is_filled = ? "
-                "WHERE team_id = ? AND role_name = ?",
-                (1 if is_filled else 0, team_id, role_name.strip()),
-            )
-            return cur.rowcount > 0
+        flag = 1 if is_filled else 0
+        clean = role_name.strip()
+
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE team_roles_needed SET is_filled = ? "
+                    "WHERE team_id = ? AND role_name = ?",
+                    (flag, team_id, clean),
+                )
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
     def list_for_team(self, team_id, only_open: bool = False):
         if only_open:
@@ -66,13 +72,18 @@ class TeamRoleDB(Database):
         return self.find(team_id=team_id)
 
     def remove_role(self, team_id, role_name: str):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM team_roles_needed "
-                "WHERE team_id = ? AND role_name = ?",
-                (team_id, role_name.strip()),
-            )
-            return cur.rowcount > 0
+        clean = role_name.strip()
+
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM team_roles_needed "
+                    "WHERE team_id = ? AND role_name = ?",
+                    (team_id, clean),
+                )
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
 
 # --------------------------------------------------------------------------
@@ -93,7 +104,15 @@ class TeamMemberDB(Database):
     # can only be in one team.
 
     @staticmethod
-    def _fetch_team_and_check_cap(conn, team_id):
+    def _resolve_cap(team: dict) -> int:
+        return (
+            team["max_size_override"]
+            if team["max_size_override"] is not None
+            else team["min_team_size"] + team["team_size_range"]
+        )
+
+    @classmethod
+    def _fetch_team_and_check_cap(cls, conn, team_id):
         team = conn.execute("""
             SELECT t.competition_id, t.max_size_override,
                    c.min_team_size, c.team_size_range
@@ -103,11 +122,7 @@ class TeamMemberDB(Database):
         if team is None:
             raise ValueError("Team not found")
 
-        cap = (
-            team["max_size_override"]
-            if team["max_size_override"] is not None
-            else team["min_team_size"] + team["team_size_range"]
-        )
+        cap = cls._resolve_cap(team)
         size = conn.execute(
             "SELECT COUNT(*) AS n FROM team_members WHERE team_id = ?",
             (team_id,),
@@ -117,10 +132,19 @@ class TeamMemberDB(Database):
         return team
 
     @staticmethod
-    def _insert_member_row(conn, team_id, participant_id, role):
-        conn.execute(
-            "INSERT INTO team_members (team_id, participant_id, role) "
-            "VALUES (?, ?, ?)", (team_id, participant_id, role))
+    def _insert_member_row(conn, team_id, participant_id, role, cap: int):
+        # Single-statement conditional INSERT enforces capacity atomically at the
+        # SQLite/Turso engine level even across concurrent remote connections.
+        cur = conn.execute(
+            """
+            INSERT INTO team_members (team_id, participant_id, role)
+            SELECT ?, ?, ?
+            WHERE (SELECT COUNT(*) FROM team_members WHERE team_id = ?) < ?
+            """,
+            (team_id, participant_id, role, team_id, cap),
+        )
+        if cur.rowcount == 0:
+            raise ValueError("Team is full")
         conn.execute(
             "UPDATE participants SET is_in_team = 1 WHERE id = ?",
             (participant_id,))
@@ -131,67 +155,94 @@ class TeamMemberDB(Database):
         Enforces teams.max_size_override or competition max_team_size.
         Raises ValueError if the team is full or the competitions differ.
         """
-        with self._connect() as conn:
-            team = self._fetch_team_and_check_cap(conn, team_id)
+        def _op():
+            with self._connect() as conn:
+                team = self._fetch_team_and_check_cap(conn, team_id)
+                cap = self._resolve_cap(team)
 
-            part = conn.execute(
-                "SELECT competition_id FROM participants WHERE id = ?",
-                (participant_id,),
-            ).fetchone()
-            if part is None or part["competition_id"] != team["competition_id"]:
-                raise ValueError("Participant is not in this team's competition")
+                part = conn.execute(
+                    "SELECT competition_id FROM participants WHERE id = ?",
+                    (participant_id,),
+                ).fetchone()
+                if part is None or part["competition_id"] != team["competition_id"]:
+                    raise ValueError("Participant is not in this team's competition")
 
-            self._insert_member_row(conn, team_id, participant_id, role)
+                self._insert_member_row(conn, team_id, participant_id, role, cap=cap)
+
+        return self._run_with_retry(_op)
 
     def add_user(self, team_id, user_id, role="member"):
         """
         Atomically ensure a participants row exists (INSERT OR IGNORE),
         enforce team capacity, add to team_members, and set is_in_team = 1.
         """
-        with self._connect() as conn:
-            team = self._fetch_team_and_check_cap(conn, team_id)
-            comp_id = team["competition_id"]
+        def _op():
+            with self._connect() as conn:
+                team = self._fetch_team_and_check_cap(conn, team_id)
+                comp_id = team["competition_id"]
+                cap = self._resolve_cap(team)
 
-            conn.execute(
-                "INSERT OR IGNORE INTO participants (user_id, competition_id) "
-                "VALUES (?, ?)", (user_id, comp_id))
-            part = conn.execute(
-                "SELECT id FROM participants WHERE user_id = ? AND competition_id = ?",
-                (user_id, comp_id),
-            ).fetchone()
-            self._insert_member_row(conn, team_id, part["id"], role)
-            return part["id"]
+                conn.execute(
+                    "INSERT OR IGNORE INTO participants (user_id, competition_id) "
+                    "VALUES (?, ?)", (user_id, comp_id))
+                part = conn.execute(
+                    "SELECT id FROM participants WHERE user_id = ? AND competition_id = ?",
+                    (user_id, comp_id),
+                ).fetchone()
+                existing = conn.execute(
+                    "SELECT team_id FROM team_members WHERE participant_id = ?",
+                    (part["id"],),
+                ).fetchone()
+                if existing and existing["team_id"] == team_id:
+                    conn.execute(
+                        "UPDATE participants SET is_in_team = 1 WHERE id = ?",
+                        (part["id"],),
+                    )
+                    return part["id"]
+                self._insert_member_row(conn, team_id, part["id"], role, cap=cap)
+                return part["id"]
+
+        return self._run_with_retry(_op)
 
     def remove_member(self, participant_id):
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM team_members WHERE participant_id = ?",
-                (participant_id,))
-            conn.execute(
-                "UPDATE participants SET is_in_team = 0 WHERE id = ?",
-                (participant_id,))
-            return cur.rowcount > 0
+        def _op():
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM team_members WHERE participant_id = ?",
+                    (participant_id,))
+                conn.execute(
+                    "UPDATE participants SET is_in_team = 0 WHERE id = ?",
+                    (participant_id,))
+                return cur.rowcount > 0
+
+        return self._run_with_retry(_op)
 
     def members(self, team_id):
-        with self._connect() as conn:
-            rows = conn.execute("""
-                SELECT tm.participant_id, tm.role, p.user_id,
-                       u.username, u.display_name, u.photo
-                FROM team_members tm
-                JOIN participants p ON p.id = tm.participant_id
-                JOIN users u ON u.id = p.user_id
-                WHERE tm.team_id = ?
-                ORDER BY tm.id
-            """, (team_id,)).fetchall()
-        return [dict(r) for r in rows]
+        def _op():
+            with self._connect() as conn:
+                rows = conn.execute("""
+                    SELECT tm.participant_id, tm.role, p.user_id,
+                           u.username, u.display_name, u.photo
+                    FROM team_members tm
+                    JOIN participants p ON p.id = tm.participant_id
+                    JOIN users u ON u.id = p.user_id
+                    WHERE tm.team_id = ?
+                    ORDER BY tm.id
+                """, (team_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_with_retry(_op)
 
     def is_complete(self, team_id):
         """True once the team has at least min_team_size members."""
-        with self._connect() as conn:
-            row = conn.execute("""
-                SELECT (SELECT COUNT(*) FROM team_members WHERE team_id = t.id)
-                       >= c.min_team_size AS ok
-                FROM teams t JOIN competitions c ON c.id = t.competition_id
-                WHERE t.id = ?
-            """, (team_id,)).fetchone()
-        return bool(row["ok"]) if row else False
+        def _op():
+            with self._connect() as conn:
+                row = conn.execute("""
+                    SELECT (SELECT COUNT(*) FROM team_members WHERE team_id = t.id)
+                           >= c.min_team_size AS ok
+                    FROM teams t JOIN competitions c ON c.id = t.competition_id
+                    WHERE t.id = ?
+                """, (team_id,)).fetchone()
+            return bool(row["ok"]) if row else False
+
+        return self._run_with_retry(_op)
