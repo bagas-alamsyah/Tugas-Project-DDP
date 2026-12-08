@@ -153,7 +153,7 @@ def render_profile(dbs: dict, prof: dict) -> None:
                     mime = uploaded_photo.type or "image/jpeg"
                     b64 = base64.b64encode(uploaded_photo.getvalue()).decode("ascii")
                     photo_data = f"data:{mime};base64,{b64}"
-                avg_weight = sum(LEVEL_WEIGHTS[new_skill_levels.get(s, "Menengah")] for s in skills) / len(skills)
+                avg_weight = sum(LEVEL_WEIGHTS.get(new_skill_levels.get(s, "Menengah"), 0.8) for s in skills) / len(skills)
                 dominant_lvl = "Mahir" if avg_weight >= 0.9 else ("Menengah" if avg_weight >= 0.72 else "Pemula")
                 avail_str = ", ".join(avail_slots) if avail_slots else "Fleksibel Setiap Hari"
                 updated_prof = {

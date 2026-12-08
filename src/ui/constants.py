@@ -15,7 +15,7 @@ ROLE_OPTS = [
 ]
 CAT_OPTS = ["Hackathon", "Business Case", "UI/UX Design", "Data Science", "Competitive Programming"]
 LEVEL_OPTS = ["Pemula", "Menengah", "Mahir"]
-LEVEL_WEIGHTS = {"Pemula": 0.6, "Menengah": 0.8, "Mahir": 1.0}
+LEVEL_WEIGHTS = {"Pemula": 0.6, "Menengah": 0.8, "Mahir": 1.0, "Expert": 1.0}
 VIBE_USER_OPTS = ["Boleh Vibe Coding (AI-Assisted)", "No-AI / Coding Manual", "Fleksibel"]
 VIBE_COMP_OPTS = ["Boleh Vibe Coding", "No-AI / Manual Only"]
 TIME_SLOT_OPTS = [

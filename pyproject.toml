@@ -23,5 +23,5 @@ dev = [
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src"]
+testpaths = ["tests", "matching_test.py"]
+pythonpath = [".", "src"]

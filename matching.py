@@ -16,7 +16,7 @@ ROLE_WEIGHT = 0.3
 TIME_WEIGHT = 0.2
 
 # Proficiency level -> multiplier applied to a matched skill.
-LEVEL_WEIGHTS = {"Pemula": 0.6, "Menengah": 0.8, "Mahir": 1.0}
+LEVEL_WEIGHTS = {"Pemula": 0.6, "Menengah": 0.8, "Mahir": 1.0, "Expert": 1.0}
 DEFAULT_LEVEL = "Menengah"
 
 # A slot that means "free at any time".
@@ -57,7 +57,13 @@ def _norm(text) -> str:
 def _level_weight(cand: dict, skill: str) -> float:
     """Return the proficiency multiplier of one candidate skill."""
     levels = cand.get("skill_levels") or {}
-    level = levels.get(skill, cand.get("level", DEFAULT_LEVEL))
+    level = levels.get(skill)
+    if level is None:
+        norm_skill = _norm(skill)
+        level = next(
+            (v for k, v in levels.items() if _norm(k) == norm_skill),
+            cand.get("level", DEFAULT_LEVEL),
+        )
     return LEVEL_WEIGHTS.get(level, LEVEL_WEIGHTS[DEFAULT_LEVEL])
 
 
