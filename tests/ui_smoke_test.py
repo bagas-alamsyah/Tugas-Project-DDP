@@ -1,12 +1,16 @@
+from io import BytesIO
 import logging
 from pathlib import Path
 
+from PIL import Image
+import pytest
 import streamlit as st
 
 from services.data_bridge import (
     create_team,
     ensure_app_columns,
     load_competitions,
+    load_teams,
     load_user_profile,
     save_user_profile,
     seed_competitions_if_empty,
@@ -18,7 +22,7 @@ from ui.pages.landing import render_landing
 from ui.pages.profile import render_profile
 from ui.pages.recommendations import render_recommendations
 from ui.pages.teams import render_teams
-from ui.styles import inject_styles
+from ui.styles import avatar, inject_styles, process_profile_photo
 
 
 def test_no_python_files_contain_utf8_bom():
@@ -98,3 +102,49 @@ def test_all_ui_pages_render_without_error(dbs, monkeypatch):
         initial_member_ids=[uid],
     )
     render_teams(dbs, prof)
+
+
+def test_profile_photo_compression_validation_and_team_propagation(dbs):
+    # Rectangular 1200x800 PNG -> compressed square 256x256 WebP data URI
+    raw_buf = BytesIO()
+    Image.new("RGBA", (1200, 800), (140, 95, 60, 255)).save(raw_buf, format="PNG")
+    data_uri = process_profile_photo(raw_buf.getvalue())
+    assert data_uri.startswith("data:image/webp;base64,")
+    assert len(data_uri) < 30_000
+
+    # Invalid / non-image / oversized payloads are rejected
+    with pytest.raises(ValueError):
+        process_profile_photo(b"")
+    with pytest.raises(ValueError):
+        process_profile_photo(b"<svg onload='alert(1)'></svg>")
+    with pytest.raises(ValueError):
+        process_profile_photo(b"x" * 1024, max_upload_bytes=512)
+
+    # avatar() allows safe raster data URIs, blocks svg data URIs
+    assert "<img " in avatar("Farraj Bagas", photo_url=data_uri)
+    svg_avatar = avatar("Farraj Bagas", photo_url="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")
+    assert "<img " not in svg_avatar
+    assert "FB" in svg_avatar
+
+    # Profile photo propagates to load_teams() member_photos
+    ensure_app_columns(dbs)
+    seed_competitions_if_empty(dbs)
+    uid = dbs["users"].register("photo@ui.ac.id", "secret123", display_name="Photo User")
+    prof = load_user_profile(dbs, uid)
+    prof["skills"] = ["Python"]
+    prof["photo"] = data_uri
+    save_user_profile(dbs, uid, prof)
+
+    comp_id = load_competitions(dbs)[0]["id"]
+    create_team(
+        dbs,
+        name="Tim Bergambar",
+        competition_id=comp_id,
+        max_size=3,
+        roles_needed=[],
+        contact="",
+        creator_user_id=uid,
+        initial_member_ids=[uid],
+    )
+    teams = load_teams(dbs)
+    assert teams[0]["member_photos"] == [data_uri]

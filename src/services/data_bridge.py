@@ -225,6 +225,7 @@ def load_teams(dbs: dict) -> list[dict]:
         )
         member_rows = dbs["team_members"].members(tid)
         member_names = [m["display_name"] or m["username"] for m in member_rows]
+        member_photos = [m.get("photo") or "" for m in member_rows]
         member_user_ids = [m["user_id"] for m in member_rows]
         roles_needed = [r["role_name"] for r in dbs["team_roles"].list_for_team(tid, only_open=True)]
         teams.append({
@@ -234,6 +235,7 @@ def load_teams(dbs: dict) -> list[dict]:
             "competition": comp_title,
             "max_size": int(max_size),
             "members": member_names,
+            "member_photos": member_photos,
             "member_user_ids": member_user_ids,
             "created_by": t.get("created_by"),
             "roles_needed": roles_needed,

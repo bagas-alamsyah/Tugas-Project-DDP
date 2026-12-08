@@ -1,5 +1,4 @@
 """Profile page backed by UserDB, SkillDB, and TimeAvailabilityDB."""
-import base64
 from html import escape as esc
 import streamlit as st
 from services.data_bridge import save_user_profile
@@ -11,7 +10,15 @@ from ui.constants import (
     TIME_SLOT_OPTS,
     VIBE_USER_OPTS,
 )
-from ui.styles import avatar, badges, html, safe_url, skill_level_badges, vibe_badge
+from ui.styles import (
+    avatar,
+    badges,
+    html,
+    process_profile_photo,
+    safe_url,
+    skill_level_badges,
+    vibe_badge,
+)
 
 
 def render_profile(dbs: dict, prof: dict) -> None:
@@ -141,7 +148,19 @@ def render_profile(dbs: dict, prof: dict) -> None:
                         key=f"sk_lvl_{sk}",
                     )
 
-        uploaded_photo = st.file_uploader("Foto Profil (Opsional, PNG/JPG/WEBP)", type=["png", "jpg", "jpeg", "webp"])
+        up_ver = int(st.session_state.get("_photo_uploader_ver", 0))
+        uploaded_photo = st.file_uploader(
+            "Foto Profil (Opsional, PNG/JPG/WEBP, maks. 5 MB)",
+            type=["png", "jpg", "jpeg", "webp"],
+            key=f"profile_photo_up_{up_ver}",
+        )
+        remove_photo = False
+        if prof.get("photo"):
+            remove_photo = st.checkbox(
+                "Hapus foto profil saat ini (kembali ke avatar inisial)",
+                value=False,
+                key=f"remove_profile_photo_{up_ver}",
+            )
 
         st.write("")
         if st.button("Simpan Perubahan Profil", key="save_profile_btn", width="stretch", type="primary"):
@@ -149,32 +168,40 @@ def render_profile(dbs: dict, prof: dict) -> None:
                 st.error("Nama lengkap dan minimal 1 keahlian wajib diisi.")
             else:
                 photo_data = prof.get("photo", "")
+                photo_ok = True
                 if uploaded_photo is not None:
-                    mime = uploaded_photo.type or "image/jpeg"
-                    b64 = base64.b64encode(uploaded_photo.getvalue()).decode("ascii")
-                    photo_data = f"data:{mime};base64,{b64}"
-                avg_weight = sum(LEVEL_WEIGHTS.get(new_skill_levels.get(s, "Menengah"), 0.8) for s in skills) / len(skills)
-                dominant_lvl = "Mahir" if avg_weight >= 0.9 else ("Menengah" if avg_weight >= 0.72 else "Pemula")
-                avail_str = ", ".join(avail_slots) if avail_slots else "Fleksibel Setiap Hari"
-                updated_prof = {
-                    "name": name.strip(),
-                    "major": major.strip(),
-                    "year": int(year),
-                    "campus": campus.strip(),
-                    "role": role,
-                    "skills": skills,
-                    "skill_levels": new_skill_levels,
-                    "level": dominant_lvl,
-                    "vibe_pref": vibe_pref,
-                    "availability": avail_str,
-                    "availability_slots": avail_slots,
-                    "contact": contact.strip(),
-                    "portfolio": portfolio.strip(),
-                    "photo": photo_data,
-                }
-                user_id = st.session_state.get("current_user_id")
-                if user_id is not None:
-                    updated_prof = save_user_profile(dbs, user_id, updated_prof)
-                st.session_state.user_profile = updated_prof
-                st.toast("Profil berhasil diperbarui dan disimpan ke database.")
-                st.rerun()
+                    try:
+                        photo_data = process_profile_photo(uploaded_photo.getvalue())
+                    except ValueError as exc:
+                        st.error(str(exc))
+                        photo_ok = False
+                elif remove_photo:
+                    photo_data = ""
+
+                if photo_ok:
+                    avg_weight = sum(LEVEL_WEIGHTS.get(new_skill_levels.get(s, "Menengah"), 0.8) for s in skills) / len(skills)
+                    dominant_lvl = "Mahir" if avg_weight >= 0.9 else ("Menengah" if avg_weight >= 0.72 else "Pemula")
+                    avail_str = ", ".join(avail_slots) if avail_slots else "Fleksibel Setiap Hari"
+                    updated_prof = {
+                        "name": name.strip(),
+                        "major": major.strip(),
+                        "year": int(year),
+                        "campus": campus.strip(),
+                        "role": role,
+                        "skills": skills,
+                        "skill_levels": new_skill_levels,
+                        "level": dominant_lvl,
+                        "vibe_pref": vibe_pref,
+                        "availability": avail_str,
+                        "availability_slots": avail_slots,
+                        "contact": contact.strip(),
+                        "portfolio": portfolio.strip(),
+                        "photo": photo_data,
+                    }
+                    user_id = st.session_state.get("current_user_id")
+                    if user_id is not None:
+                        updated_prof = save_user_profile(dbs, user_id, updated_prof)
+                    st.session_state.user_profile = updated_prof
+                    st.session_state["_photo_uploader_ver"] = up_ver + 1
+                    st.toast("Profil berhasil diperbarui dan disimpan ke database.")
+                    st.rerun()

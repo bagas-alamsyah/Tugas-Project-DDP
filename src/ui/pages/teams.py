@@ -110,9 +110,11 @@ def render_teams(dbs: dict, prof: dict) -> None:
                 if tm["roles_needed"]
                 else '<span class="rect-tag subtle">Terbuka untuk semua peran</span>'
             )
+            cur_photos = tm.get("member_photos") or []
             avatars_row = "".join(
-                f'<span style="display:inline-flex;margin-right:6px;">{avatar(m, size=32)}</span>'
-                for m in cur_members[:4]
+                f'<span style="display:inline-flex;margin-right:6px;">'
+                f'{avatar(m, size=32, photo_url=cur_photos[i] if i < len(cur_photos) else "")}</span>'
+                for i, m in enumerate(cur_members[:4])
             )
 
             with cols[col_idx]:

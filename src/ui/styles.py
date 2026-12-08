@@ -1,6 +1,56 @@
 """HTML rendering helpers and architectural CSS injection."""
+import base64
 from html import escape as esc
+from io import BytesIO
+from PIL import Image, ImageOps, UnidentifiedImageError
 import streamlit as st
+
+_SAFE_DATA_IMAGE_PREFIXES = (
+    "data:image/webp;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/jpg;base64,",
+    "data:image/png;base64,",
+)
+_ALLOWED_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP", "MPO"}
+MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024
+PROFILE_PHOTO_SIZE_PX = 256
+
+
+def process_profile_photo(
+    raw_bytes: bytes,
+    max_upload_bytes: int = MAX_PROFILE_PHOTO_BYTES,
+    target_px: int = PROFILE_PHOTO_SIZE_PX,
+) -> str:
+    """Validate, EXIF-orient, square-crop, and compress an uploaded photo into a WebP data URI."""
+    if not raw_bytes:
+        raise ValueError("File foto kosong.")
+    if len(raw_bytes) > max_upload_bytes:
+        max_mb = max_upload_bytes // (1024 * 1024)
+        raise ValueError(f"Ukuran foto terlalu besar (maksimal {max_mb} MB).")
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+            if fmt not in _ALLOWED_IMAGE_FORMATS:
+                raise ValueError("Format foto harus PNG, JPG/JPEG, atau WEBP.")
+            if img.width * img.height > 25_000_000:
+                raise ValueError("Resolusi foto terlalu besar.")
+            oriented = ImageOps.exif_transpose(img)
+            if oriented.mode not in ("RGB", "RGBA"):
+                oriented = oriented.convert("RGBA" if "A" in oriented.getbands() else "RGB")
+            square = ImageOps.fit(
+                oriented,
+                (target_px, target_px),
+                method=Image.Resampling.LANCZOS,
+            )
+            buf = BytesIO()
+            square.save(buf, format="WEBP", quality=85, method=4)
+    except ValueError:
+        raise
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError("File gambar tidak valid atau rusak. Gunakan PNG, JPG, atau WEBP.") from exc
+
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/webp;base64,{b64}"
 
 
 def html(markup: str) -> None:
@@ -40,13 +90,18 @@ def avatar(name: str, size: int = 64, photo_url: str = "") -> str:
         f"display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;"
     )
     if raw_url:
-        src = raw_url if raw_url.startswith("data:image/") else safe_url(raw_url)
-        return (
-            f'<div style="{ring_style}background:var(--brown-soft);">'
-            f'<img src="{esc(src)}" alt="{esc(name or "Avatar")}" '
-            f'style="width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />'
-            f'</div>'
-        )
+        low_url = raw_url.lower()
+        if low_url.startswith("data:"):
+            src = raw_url if low_url.startswith(_SAFE_DATA_IMAGE_PREFIXES) else ""
+        else:
+            src = safe_url(raw_url)
+        if src:
+            return (
+                f'<div style="{ring_style}background:var(--brown-soft);">'
+                f'<img src="{esc(src)}" alt="{esc(name or "Avatar")}" '
+                f'style="width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />'
+                f'</div>'
+            )
     init_txt = esc(initials_of(name))
     f_size = max(11, round(size * 0.36))
     return (
