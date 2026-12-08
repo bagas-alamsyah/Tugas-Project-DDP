@@ -4,10 +4,12 @@ import streamlit as st
 from matching import compute_match_breakdown
 from services.data_bridge import (
     create_team,
+    find_user_team,
     join_team,
     load_all_candidates,
     load_competitions,
     load_teams,
+    unique_team_name,
 )
 from ui.constants import AVATAR_PORTRAITS, ROLE_OPTS, VIBE_USER_OPTS
 from ui.styles import avatar, html, safe_url, skill_level_badges, vibe_badge
@@ -244,36 +246,45 @@ def render_recommendations(dbs: dict, prof: dict) -> None:
                             st.toast("Belum ada kompetisi tersedia.")
                         elif c.get("id") is None:
                             st.toast(f"Kandidat demo {c['name']} — hubungi lewat kontak untuk mengundang ke tim.")
+                        elif curr_user_id is None:
+                            st.error("Silakan Log In terlebih dahulu untuk mengajak rekan ke tim.")
                         else:
                             teams = load_teams(dbs)
-                            existing = next(
-                                (t for t in teams if t["competition_id"] == target_comp["id"]),
-                                None,
+                            existing = find_user_team(teams, target_comp["id"], curr_user_id)
+                            cand_team = find_user_team(
+                                teams, target_comp["id"], c["id"], include_created=False
                             )
                             try:
-                                if existing:
-                                    if c["id"] in existing["member_user_ids"]:
-                                        st.toast(f"{c['name']} sudah berada di {existing['name']}.")
-                                    elif len(existing["members"]) >= existing["max_size"]:
+                                if existing and cand_team and cand_team["id"] == existing["id"]:
+                                    st.toast(f"{c['name']} sudah berada di {existing['name']}.")
+                                elif cand_team:
+                                    st.toast(
+                                        f"{c['name']} sudah tergabung di {cand_team['name']} untuk kompetisi ini."
+                                    )
+                                elif existing:
+                                    if len(existing["members"]) >= existing["max_size"]:
                                         st.toast(f"{existing['name']} sudah penuh.")
                                     else:
                                         join_team(dbs, existing["id"], c["id"])
                                         st.toast(f"{c['name']} berhasil direkrut ke {existing['name']}!")
                                 else:
-                                    leader = prof.get("name") or "Ketua Tim"
+                                    leader_words = (prof.get("name") or "").split()
+                                    leader_first = leader_words[0] if leader_words else "Ketua"
+                                    team_name = unique_team_name(
+                                        f"Tim {leader_first}", teams, target_comp["id"]
+                                    )
                                     needed = [r for r in ROLE_OPTS if r not in {prof.get("role"), c_role}][:2]
-                                    members_init = [uid for uid in (curr_user_id, c["id"]) if uid is not None]
                                     create_team(
                                         dbs,
-                                        name=f"Tim {leader.split()[0]}",
+                                        name=team_name,
                                         competition_id=target_comp["id"],
                                         max_size=int(target_comp.get("team_size") or 3),
                                         roles_needed=needed,
                                         contact=prof.get("contact", ""),
                                         creator_user_id=curr_user_id,
-                                        initial_member_ids=members_init,
+                                        initial_member_ids=[curr_user_id, c["id"]],
                                     )
-                                    st.toast(f"Tim baru dibentuk bersama {c['name']}! Cek di halaman Tim Saya.")
+                                    st.toast(f"{team_name} dibentuk bersama {c['name']}! Cek di halaman Tim Saya.")
                             except Exception as exc:
                                 st.error(f"Gagal menambahkan ke tim: {exc}")
                 with act2:

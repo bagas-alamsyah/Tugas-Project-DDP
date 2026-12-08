@@ -242,6 +242,42 @@ def load_teams(dbs: dict) -> list[dict]:
     return teams
 
 
+def find_user_team(
+    teams: list[dict],
+    competition_id: int,
+    user_id: int | None,
+    *,
+    include_created: bool = True,
+) -> dict | None:
+    """Return the team in `competition_id` that `user_id` belongs to (or created)."""
+    if user_id is None:
+        return None
+    for team in teams:
+        if team["competition_id"] != competition_id:
+            continue
+        if user_id in team["member_user_ids"]:
+            return team
+        if include_created and team.get("created_by") == user_id:
+            return team
+    return None
+
+
+def unique_team_name(base_name: str, teams: list[dict], competition_id: int) -> str:
+    """Return `base_name` or `<base_name> <n>` so it does not collide in `competition_id`."""
+    clean = (base_name or "Tim Baru").strip() or "Tim Baru"
+    taken = {
+        t["name"].strip().lower()
+        for t in teams
+        if t["competition_id"] == competition_id and t.get("name")
+    }
+    if clean.lower() not in taken:
+        return clean
+    suffix = 2
+    while f"{clean} {suffix}".lower() in taken:
+        suffix += 1
+    return f"{clean} {suffix}"
+
+
 def create_team(
     dbs: dict,
     name: str,

@@ -64,3 +64,46 @@ class TestTeamAndMembership:
         dbs["team_members"].add_user(tid, u1)
         with pytest.raises(ValueError, match="full"):
             dbs["team_members"].add_user(tid, u2)
+
+    def test_find_user_team_and_unique_team_name(self, dbs, sample_users, open_comp):
+        from services.data_bridge import create_team, find_user_team, load_teams, unique_team_name
+
+        u1, u2 = sample_users
+        u3 = dbs["users"].register("carol@ui.ac.id", "pw123456", display_name="Carol")
+
+        t1_id = create_team(
+            dbs,
+            name="Tim Alice",
+            competition_id=open_comp,
+            max_size=3,
+            roles_needed=["UI/UX Designer"],
+            contact="wa.me/111",
+            creator_user_id=u1,
+            initial_member_ids=[u1],
+        )
+        teams = load_teams(dbs)
+
+        # u1 owns/is in Tim Alice, while u2 has NO team in open_comp yet
+        assert find_user_team(teams, open_comp, u1)["id"] == t1_id
+        assert find_user_team(teams, open_comp, u2) is None
+        assert find_user_team(teams, open_comp, None) is None
+
+        # Auto-generated team name avoids collision in the same competition
+        assert unique_team_name("Tim Alice", teams, open_comp) == "Tim Alice 2"
+        assert unique_team_name("Tim Bob", teams, open_comp) == "Tim Bob"
+
+        # When u2 creates their own team and invites u3, it does not touch u1's team
+        t2_id = create_team(
+            dbs,
+            name=unique_team_name("Tim Alice", teams, open_comp),
+            competition_id=open_comp,
+            max_size=3,
+            roles_needed=[],
+            contact="",
+            creator_user_id=u2,
+            initial_member_ids=[u2, u3],
+        )
+        teams_after = load_teams(dbs)
+        assert find_user_team(teams_after, open_comp, u1)["id"] == t1_id
+        assert find_user_team(teams_after, open_comp, u2)["id"] == t2_id
+        assert find_user_team(teams_after, open_comp, u3, include_created=False)["id"] == t2_id
