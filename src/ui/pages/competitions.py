@@ -1,4 +1,5 @@
 """Competitions catalog page backed by CompetitionDB."""
+from datetime import date, timedelta
 from html import escape as esc
 import inspect
 import streamlit as st
@@ -10,7 +11,7 @@ from ui.constants import (
     SKILL_OPTS,
     VIBE_COMP_OPTS,
     auto_detect_comp_specs,
-    find_existing_competition,
+    classify_competition_match,
 )
 from ui.styles import badges, html, vibe_badge
 
@@ -51,32 +52,47 @@ def render_competitions(dbs: dict) -> None:
     with st.expander("+ Cek atau Tambah Kompetisi Baru (Auto-Suggest & Anti-Duplikat)"):
         html("""
             <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
-                Ketik nama lomba (misal: <i>gema</i> untuk <b>GEMASTIK</b>). Jika sudah ada di katalog, sistem langsung mengarahkanmu untuk membuat tim agar tidak ada data ganda.
+                Ketik nama lomba (misal: <i>gema</i> untuk cek <b>GEMASTIK</b>). Jika nama persis sudah terdaftar, sistem mengarahkanmu ke lomba tersebut; jika hanya mirip (misal cabang lomba berbeda), kamu tetap bisa menambahkannya.
             </div>
         """)
+        last_saved_title = st.session_state.pop("last_saved_comp_title", None)
+        if last_saved_title:
+            st.success(f"Kompetisi '{last_saved_title}' berhasil ditambahkan ke katalog di bawah.")
+
+        comp_form_ver = st.session_state.get("new_comp_form_ver", 0)
         existing_titles = [c["title"] for c in comps]
         if "accept_new_options" in inspect.signature(st.selectbox).parameters:
             title_in = st.selectbox(
                 "Cari atau Ketik Nama Kompetisi *",
                 existing_titles,
                 index=None,
-                placeholder="Ketik 'gema' untuk lihat Gemastik, atau ketik nama lomba baru...",
+                placeholder="Ketik 'gema' untuk cek Gemastik, atau ketik nama lomba baru lalu tekan Enter...",
                 accept_new_options=True,
-                key="new_comp_title_select",
+                key=f"new_comp_title_select_{comp_form_ver}",
             ) or ""
         else:
             title_in = st.text_input(
                 "Cari atau Ketik Nama Kompetisi *",
-                key="new_comp_title",
+                key=f"new_comp_title_{comp_form_ver}",
                 placeholder="Contoh: Gemastik atau GarudaHacks AI Datathon 2026",
             )
 
-        matched_existing = find_existing_competition(title_in, comps)
+        matched_existing, is_exact_match = classify_competition_match(title_in, comps)
         if matched_existing:
+            banner_label = (
+                "KOMPETISI SUDAH TERDAFTAR DI KATALOG"
+                if is_exact_match
+                else "DITEMUKAN KOMPETISI SERUPA DI KATALOG"
+            )
+            banner_note = (
+                "Nama kompetisi ini sudah terdaftar persis di katalog — langsung bentuk tim atau cari rekan untuk kompetisi ini."
+                if is_exact_match
+                else f"Jika yang kamu maksud adalah kompetisi di atas, langsung gunakan tombol di bawah. Jika '{esc(title_in.strip())}' adalah cabang atau ajang berbeda, tetap lengkapi formulir di bawah."
+            )
             html(f"""
                 <div style="background:rgba(139,94,60,0.16);border:1px solid var(--border-strong);border-radius:12px;padding:16px 18px;margin:8px 0 12px;">
                     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
-                        <span style="font-size:10.5px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--brown-light);">KOMPETISI SUDAH TERDAFTAR DI KATALOG</span>
+                        <span style="font-size:10.5px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--brown-light);">{banner_label}</span>
                         {vibe_badge(matched_existing.get('vibe_policy', 'Boleh Vibe Coding'))}
                     </div>
                     <div style="font-size:17px;font-weight:800;color:#fff;margin-bottom:3px;">{esc(matched_existing['title'])}</div>
@@ -84,55 +100,83 @@ def render_competitions(dbs: dict) -> None:
                         {esc(matched_existing['category'])} · Penyelenggara: <b style="color:var(--ink)">{esc(matched_existing['organizer'])}</b> · Tenggat: <b style="color:var(--ink)">{esc(matched_existing['deadline'])}</b>
                     </div>
                     <div style="font-size:12.5px;color:var(--ink);margin-top:8px;">
-                        Kamu tidak perlu menambahkan lomba ini lagi — langsung bentuk tim atau cari rekan untuk kompetisi ini.
+                        {banner_note}
                     </div>
                 </div>
             """)
             dup_c1, dup_c2 = st.columns(2, gap="small")
             with dup_c1:
-                if st.button("Bentuk Tim untuk Lomba Ini →", key="dup_go_team", width="stretch", type="primary"):
+                if st.button("Bentuk Tim untuk Lomba Ini →", key=f"dup_go_team_{comp_form_ver}", width="stretch", type="primary"):
                     st.session_state.team_target_comp = matched_existing["title"]
                     st.session_state.active_page = "Tim Saya"
                     st.rerun()
             with dup_c2:
-                if st.button("Cari Rekan untuk Lomba Ini →", key="dup_go_rec", width="stretch", type="secondary"):
+                if st.button("Cari Rekan untuk Lomba Ini →", key=f"dup_go_rec_{comp_form_ver}", width="stretch", type="secondary"):
                     st.session_state.selected_comp = matched_existing["title"]
                     st.session_state.active_page = "Rekomendasi"
                     st.rerun()
-        elif title_in.strip():
+
+        if title_in.strip() and not is_exact_match:
+            if matched_existing:
+                st.write("")
             auto_cat, auto_roles, auto_skills = auto_detect_comp_specs(title_in)
             f2, f3 = st.columns([1.4, 0.8], gap="small")
-            cat_in = f2.selectbox("Kategori Bidang", CAT_OPTS, index=CAT_OPTS.index(auto_cat))
-            team_size_in = f3.number_input("Ukuran Tim (Orang)", 2, 8, 3)
+            cat_in = f2.selectbox(
+                "Kategori Bidang",
+                CAT_OPTS,
+                index=CAT_OPTS.index(auto_cat),
+                key=f"new_comp_cat_{auto_cat}_{comp_form_ver}",
+            )
+            team_size_in = f3.number_input(
+                "Ukuran Tim (Orang)",
+                2,
+                8,
+                3,
+                key=f"new_comp_size_{comp_form_ver}",
+            )
 
             f4, f5, f6_v = st.columns([1.2, 0.9, 1], gap="small")
-            org_in = f4.text_input("Penyelenggara", key="new_comp_org", placeholder="Contoh: Universitas / Kementerian / Institusi")
-            ddl_in = f5.date_input("Batas Pendaftaran", key="new_comp_ddl")
+            org_in = f4.text_input(
+                "Penyelenggara",
+                key=f"new_comp_org_{comp_form_ver}",
+                placeholder="Contoh: Universitas / Kementerian / Institusi",
+            )
+            ddl_in = f5.date_input(
+                "Batas Pendaftaran",
+                value=date.today() + timedelta(days=14),
+                key=f"new_comp_ddl_{comp_form_ver}",
+            )
             default_vibe_idx = 1 if auto_cat == "Competitive Programming" else 0
-            vibe_in = f6_v.selectbox("Kebijakan Vibe Coding / AI", VIBE_COMP_OPTS, index=default_vibe_idx)
+            vibe_in = f6_v.selectbox(
+                "Kebijakan Vibe Coding / AI",
+                VIBE_COMP_OPTS,
+                index=default_vibe_idx,
+                key=f"new_comp_vibe_{auto_cat}_{comp_form_ver}",
+            )
 
             f6, f7 = st.columns(2, gap="small")
             roles_req = f6.multiselect(
                 "Peran yang Dibutuhkan",
                 ROLE_OPTS,
                 default=[r for r in auto_roles if r in ROLE_OPTS],
-                key=f"roles_auto_{auto_cat}",
+                key=f"roles_auto_{auto_cat}_{comp_form_ver}",
             )
             skills_req = f7.multiselect(
                 "Keahlian yang Dibutuhkan",
                 SKILL_OPTS,
                 default=[s for s in auto_skills if s in SKILL_OPTS],
-                key=f"skills_auto_{auto_cat}",
+                key=f"skills_auto_{auto_cat}_{comp_form_ver}",
             )
 
-            if st.button("Simpan Kompetisi ke Katalog", key="btn_save_comp", width="stretch", type="primary"):
+            if st.button("Simpan Kompetisi ke Katalog", key=f"btn_save_comp_{comp_form_ver}", width="stretch", type="primary"):
+                clean_title = " ".join(title_in.strip().split())
                 final_roles = roles_req or auto_roles
                 final_skills = skills_req or auto_skills
                 try:
                     create_competition(
                         dbs,
                         {
-                            "title": title_in.strip(),
+                            "title": clean_title,
                             "category": cat_in,
                             "organizer": org_in.strip() or "Penyelenggara Nasional",
                             "deadline": str(ddl_in),
@@ -143,7 +187,9 @@ def render_competitions(dbs: dict) -> None:
                         },
                         created_by=st.session_state.get("current_user_id"),
                     )
-                    st.toast(f"Kompetisi '{title_in.strip()}' berhasil ditambahkan ke database.")
+                    st.session_state.new_comp_form_ver = comp_form_ver + 1
+                    st.session_state.last_saved_comp_title = clean_title
+                    st.toast(f"Kompetisi '{clean_title}' berhasil ditambahkan ke database.")
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Gagal menyimpan kompetisi: {exc}")

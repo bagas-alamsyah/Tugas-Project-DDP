@@ -1,5 +1,6 @@
 """Application constants, seed catalogs, and competition helper utilities."""
 from pathlib import Path
+import re
 import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -235,44 +236,65 @@ def load_initial_competitions() -> list:
     return loaded
 
 
-def find_existing_competition(query: str, comps: list) -> dict | None:
-    """Return matching existing competition if query matches or closely overlaps an existing title."""
-    q = (query or "").strip().lower()
+def classify_competition_match(query: str, comps: list) -> tuple[dict | None, bool]:
+    """
+    Match query against existing competitions.
+    Returns (matched_competition, is_exact_title_match).
+    """
+    q = " ".join((query or "").strip().lower().split())
     if not q:
-        return None
+        return None, False
     for c in comps:
-        if c["title"].strip().lower() == q:
-            return c
+        t_norm = " ".join(c["title"].strip().lower().split())
+        if t_norm == q:
+            return c, True
     if len(q) >= 3:
         for c in comps:
-            t_low = c["title"].strip().lower()
-            if q in t_low or t_low in q:
-                return c
-    return None
+            t_norm = " ".join(c["title"].strip().lower().split())
+            if q in t_norm or t_norm in q:
+                return c, False
+    return None, False
+
+
+def find_existing_competition(query: str, comps: list) -> dict | None:
+    """Return matching existing competition if query matches or closely overlaps an existing title."""
+    matched, _ = classify_competition_match(query, comps)
+    return matched
+
+
+def _contains_comp_keyword(title_low: str, keywords: tuple[str, ...]) -> bool:
+    """Match short acronyms (<=3 chars) on word boundaries and longer keywords by substring."""
+    for kw in keywords:
+        if len(kw) <= 3:
+            if re.search(rf"\b{re.escape(kw)}\b", title_low):
+                return True
+        elif kw in title_low:
+            return True
+    return False
 
 
 def auto_detect_comp_specs(title_text: str) -> tuple[str, list, list]:
     """Auto-detect competition category, roles_needed, and required_skills from title keywords."""
     t = title_text.lower()
-    if any(k in t for k in ("data", "ai", "ml", "machine learning", "analytics", "datathon", "kaggle")):
+    if _contains_comp_keyword(t, ("data", "ai", "ml", "machine learning", "analytics", "datathon", "kaggle")):
         return (
             "Data Science",
             ["Data / ML Engineer", "Business Analyst", "Backend Developer"],
             ["Python", "Machine Learning", "Business Analysis"],
         )
-    if any(k in t for k in ("ui", "ux", "design", "figma", "produk", "product", "prototype")):
+    if _contains_comp_keyword(t, ("ui", "ux", "design", "desain", "figma", "produk", "product", "prototype")):
         return (
             "UI/UX Design",
             ["UI/UX Designer", "Frontend Developer", "Product & Pitcher"],
             ["UI/UX", "Frontend/Web", "Pitching"],
         )
-    if any(k in t for k in ("business", "case", "bcc", "bisnis", "finance", "marketing", "pitch", "management")):
+    if _contains_comp_keyword(t, ("business", "case", "bcc", "bisnis", "finance", "marketing", "pitch", "management")):
         return (
             "Business Case",
             ["Business Analyst", "Product & Pitcher"],
             ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
         )
-    if any(k in t for k in ("cp", "competitive", "ctf", "cyber", "security", "icpc", "algoritma")):
+    if _contains_comp_keyword(t, ("cp", "competitive", "ctf", "cyber", "security", "icpc", "algoritma")):
         return (
             "Competitive Programming",
             ["Backend Developer", "Software / Fullstack Developer"],
