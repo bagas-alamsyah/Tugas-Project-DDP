@@ -1,4 +1,4 @@
-﻿from html import escape as esc
+from html import escape as esc
 from pathlib import Path
 import sys
 import tomllib

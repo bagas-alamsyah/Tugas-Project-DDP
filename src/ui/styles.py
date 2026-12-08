@@ -1,4 +1,4 @@
-﻿"""HTML rendering helpers and architectural CSS injection."""
+"""HTML rendering helpers and architectural CSS injection."""
 from html import escape as esc
 import streamlit as st
 
