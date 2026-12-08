@@ -60,6 +60,22 @@ class TestUserDB:
         users.deactivate(uid)
         assert users.get(uid)["is_active"] == 0
 
+    def test_register_deduplicates_auto_username_across_domains(self, dbs):
+        users = dbs["users"]
+        u1 = users.register("bagas@ui.ac.id", "secret123", display_name="Bagas UI")
+        u2 = users.register("bagas@gmail.com", "secret123", display_name="Bagas Gmail")
+        u3 = users.register("bagas@itb.ac.id", "secret123")
+
+        assert users.get(u1)["username"] == "bagas"
+        assert users.get(u2)["username"] == "bagas2"
+        assert users.get(u3)["username"] == "bagas3"
+        assert users.get(u3)["display_name"] == "bagas3"
+
+        # Explicit duplicate username must still fail with a constraint error
+        with pytest.raises(DB_CONSTRAINT_ERRORS) as exc_info:
+            users.register("other@ui.ac.id", "secret123", username="bagas")
+        assert _is_constraint_error(exc_info.value)
+
 
 class TestSkillDB:
     def test_skill_labels_and_queries(self, dbs, sample_users):
