@@ -48,6 +48,17 @@ class UserDB(Database):
             raise ValueError("Password cannot exceed 72 UTF-8 bytes")
         return bcrypt.hashpw(pw_bytes, bcrypt.gensalt()).decode("utf-8")
 
+    def _next_available_username(self, base_username: str, norm_email: str) -> str:
+        """Pick `base_username` or `<base_username><n>` when another email already owns it."""
+        candidate = base_username
+        suffix = 2
+        while True:
+            existing = self.get_by_username(candidate)
+            if existing is None or existing.get("email") == norm_email:
+                return candidate
+            candidate = f"{base_username}{suffix}"
+            suffix += 1
+
     def register(self, email: str, password: str, display_name: str = "",
                  affiliation: str | None = None, username: str | None = None,
                  **profile_fields):
@@ -56,7 +67,13 @@ class UserDB(Database):
         if not norm_email or "@" not in norm_email:
             raise ValueError(f"Invalid email address: {email!r}")
 
-        norm_username = (username or "").strip() or norm_email.split("@", 1)[0]
+        explicit_username = (username or "").strip()
+        base_username = explicit_username or norm_email.split("@", 1)[0]
+        norm_username = (
+            explicit_username
+            if explicit_username
+            else self._next_available_username(base_username, norm_email)
+        )
         password_hash = self.hash_password(password)
 
         # Store NULL, not '', for optional UNIQUE / nullable profile columns.
@@ -74,7 +91,20 @@ class UserDB(Database):
             else:
                 fields[key] = value
 
-        return self.insert(**fields)
+        for attempt in range(5):
+            try:
+                return self.insert(**fields)
+            except DB_CONSTRAINT_ERRORS as exc:
+                if (
+                    explicit_username
+                    or attempt == 4
+                    or not is_db_constraint_error(exc)
+                    or self.get_by_email(norm_email) is not None
+                ):
+                    raise
+                fields["username"] = self._next_available_username(base_username, norm_email)
+                if not (display_name or "").strip():
+                    fields["display_name"] = fields["username"]
 
     def get_by_email(self, email: str):
         norm = (email or "").strip().lower()
@@ -82,7 +112,14 @@ class UserDB(Database):
 
     def get_by_username(self, username: str):
         clean = (username or "").strip()
-        return self.find_one(username=clean) if clean else None
+        if not clean:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) ORDER BY id LIMIT 1",
+                (clean,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def verify_password(self, email: str, plain_password: str) -> dict | None:
         """Return user dict if email exists and password matches, else None."""
@@ -92,7 +129,7 @@ class UserDB(Database):
         if len(pw_bytes) > 72:
             return None
         user = self.get_by_email(email)
-        if not user:
+        if not user or not user.get("is_active", 1):
             return None
         stored_hash = user.get("password_hash") or ""
         if not stored_hash:

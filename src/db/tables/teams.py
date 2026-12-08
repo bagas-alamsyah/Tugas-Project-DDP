@@ -176,7 +176,7 @@ class TeamMemberDB(Database):
         with self._connect() as conn:
             rows = conn.execute("""
                 SELECT tm.participant_id, tm.role, p.user_id,
-                       u.username, u.display_name
+                       u.username, u.display_name, u.photo
                 FROM team_members tm
                 JOIN participants p ON p.id = tm.participant_id
                 JOIN users u ON u.id = p.user_id

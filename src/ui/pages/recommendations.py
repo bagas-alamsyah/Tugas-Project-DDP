@@ -4,110 +4,39 @@ import streamlit as st
 from matching import compute_match_breakdown
 from services.data_bridge import (
     create_team,
+    find_user_team,
     join_team,
     load_all_candidates,
     load_competitions,
     load_teams,
+    unique_team_name,
 )
-from ui.constants import AVATAR_PORTRAITS, ROLE_OPTS, VIBE_USER_OPTS
+from ui.constants import DEMO_COLLABORATOR_POOL, ROLE_OPTS, VIBE_USER_OPTS
 from ui.styles import avatar, html, safe_url, skill_level_badges, vibe_badge
 
-DEMO_COLLABORATOR_POOL = [
-    {
-        "name": "Nadia Putri Rahmadani",
-        "campus": "Universitas Indonesia",
-        "major": "Ilmu Komputer",
-        "role": "Data / ML Engineer",
-        "skills": ["Python", "Machine Learning", "Backend"],
-        "skill_levels": {"Python": "Mahir", "Machine Learning": "Mahir", "Backend": "Menengah"},
-        "level": "Mahir",
-        "vibe_pref": "Boleh Vibe Coding (AI-Assisted)",
-        "availability": "Senin–Jumat Malam (18:00–22:00), Sabtu–Minggu Sore–Malam (15:00–22:00)",
-        "availability_slots": ["Senin–Jumat Malam (18:00–22:00)", "Sabtu–Minggu Sore–Malam (15:00–22:00)"],
-        "contact": "https://wa.me/628121000001",
-        "photo": AVATAR_PORTRAITS[0],
-    },
-    {
-        "name": "Rafi Althaf Pratama",
-        "campus": "Universitas Indonesia",
-        "major": "Sistem Informasi",
-        "role": "UI/UX Designer",
-        "skills": ["UI/UX", "Frontend/Web", "Pitching"],
-        "skill_levels": {"UI/UX": "Mahir", "Frontend/Web": "Menengah", "Pitching": "Mahir"},
-        "level": "Mahir",
-        "vibe_pref": "Fleksibel",
-        "availability": "Fleksibel Setiap Hari",
-        "availability_slots": ["Fleksibel Setiap Hari"],
-        "contact": "https://wa.me/628121000002",
-        "photo": AVATAR_PORTRAITS[1],
-    },
-    {
-        "name": "Alya Zahra Nabila",
-        "campus": "Universitas Indonesia",
-        "major": "Manajemen",
-        "role": "Business Analyst",
-        "skills": ["Business Analysis", "Finance", "Public Speaking", "Pitching"],
-        "skill_levels": {"Business Analysis": "Mahir", "Finance": "Mahir", "Public Speaking": "Menengah", "Pitching": "Mahir"},
-        "level": "Mahir",
-        "vibe_pref": "No-AI / Coding Manual",
-        "availability": "Sabtu–Minggu Pagi–Siang (09:00–15:00), Sabtu–Minggu Sore–Malam (15:00–22:00)",
-        "availability_slots": ["Sabtu–Minggu Pagi–Siang (09:00–15:00)", "Sabtu–Minggu Sore–Malam (15:00–22:00)"],
-        "contact": "https://wa.me/628121000003",
-        "photo": AVATAR_PORTRAITS[2],
-    },
-    {
-        "name": "Kevin Danuarta",
-        "campus": "Institut Teknologi Bandung",
-        "major": "Teknik Informatika",
-        "role": "Backend Developer",
-        "skills": ["Python", "Backend", "Cyber Security"],
-        "skill_levels": {"Python": "Mahir", "Backend": "Mahir", "Cyber Security": "Menengah"},
-        "level": "Menengah",
-        "vibe_pref": "No-AI / Coding Manual",
-        "availability": "Senin–Jumat Malam (18:00–22:00)",
-        "availability_slots": ["Senin–Jumat Malam (18:00–22:00)"],
-        "contact": "https://wa.me/628121000004",
-        "photo": AVATAR_PORTRAITS[3],
-    },
-    {
-        "name": "Farhan Rizky Maulana",
-        "campus": "Universitas Indonesia",
-        "major": "Ilmu Komputer",
-        "role": "Frontend Developer",
-        "skills": ["Frontend/Web", "UI/UX", "Python"],
-        "skill_levels": {"Frontend/Web": "Mahir", "UI/UX": "Menengah", "Python": "Pemula"},
-        "level": "Menengah",
-        "vibe_pref": "Boleh Vibe Coding (AI-Assisted)",
-        "availability": "Senin–Jumat Sore (15:00–18:00), Senin–Jumat Malam (18:00–22:00)",
-        "availability_slots": ["Senin–Jumat Sore (15:00–18:00)", "Senin–Jumat Malam (18:00–22:00)"],
-        "contact": "https://wa.me/628121000005",
-        "photo": AVATAR_PORTRAITS[4],
-    },
-    {
-        "name": "Clarissa Aurelia",
-        "campus": "Universitas Gadjah Mada",
-        "major": "Sistem Informasi",
-        "role": "Product & Pitcher",
-        "skills": ["Business Analysis", "Public Speaking", "Pitching", "UI/UX"],
-        "skill_levels": {"Business Analysis": "Menengah", "Public Speaking": "Mahir", "Pitching": "Mahir", "UI/UX": "Menengah"},
-        "level": "Mahir",
-        "vibe_pref": "Fleksibel",
-        "availability": "Senin–Jumat Malam (18:00–22:00), Sabtu–Minggu Pagi–Siang (09:00–15:00)",
-        "availability_slots": ["Senin–Jumat Malam (18:00–22:00)", "Sabtu–Minggu Pagi–Siang (09:00–15:00)"],
-        "contact": "https://wa.me/628121000006",
-        "photo": AVATAR_PORTRAITS[5],
-    },
-]
+
+def resolve_recommendation_candidates(
+    dbs: dict, curr_user_id: int | None, current_name: str = ""
+) -> tuple[list[dict], bool]:
+    """Return real DB candidates when at least one exists; otherwise fall back to demo pool."""
+    db_candidates = load_all_candidates(dbs, exclude_user_id=curr_user_id)
+    if db_candidates:
+        return db_candidates, False
+    demo = [c for c in DEMO_COLLABORATOR_POOL if c["name"] != current_name]
+    return demo, True
 
 
 def render_recommendations(dbs: dict, prof: dict) -> None:
     """Render ranked teammate recommendations using 50-30-20 matching."""
     curr_user_id = st.session_state.get("current_user_id")
-    db_candidates = load_all_candidates(dbs, exclude_user_id=curr_user_id)
-    seen_names = {prof.get("name"), *[c.get("name") for c in db_candidates]}
-    candidates = db_candidates + [
-        c for c in DEMO_COLLABORATOR_POOL if c["name"] not in seen_names
-    ]
+    candidates, using_demo = resolve_recommendation_candidates(
+        dbs, curr_user_id, prof.get("name", "")
+    )
+    pool_label = (
+        f"{len(candidates)} KANDIDAT CONTOH (BELUM ADA REKAN LAIN)"
+        if using_demo
+        else f"{len(candidates)} KANDIDAT TERDAFTAR"
+    )
 
     comps = load_competitions(dbs)
     comp_titles = ["Semua Kompetisi", *[c["title"] for c in comps]]
@@ -116,7 +45,7 @@ def render_recommendations(dbs: dict, prof: dict) -> None:
 
     html(f"""
         <div class="sec-head" style="margin-bottom:22px;">
-            <div class="sec-eyebrow">ALGORITMA PENCOCOKAN TIM &nbsp;·&nbsp; {len(candidates)} KANDIDAT TERSEDIA</div>
+            <div class="sec-eyebrow">ALGORITMA PENCOCOKAN TIM &nbsp;·&nbsp; {pool_label}</div>
             <div class="sec-title" style="font-size:clamp(34px, 4.6vw, 56px);">Rekomendasi Rekan Kolaborasi.</div>
             <div class="sec-desc">Peringkat kandidat diurutkan otomatis dari skor tertinggi menggunakan rumus 50% Skill Overlap + 30% Role Fit + 20% Time Overlap.</div>
         </div>
@@ -244,36 +173,45 @@ def render_recommendations(dbs: dict, prof: dict) -> None:
                             st.toast("Belum ada kompetisi tersedia.")
                         elif c.get("id") is None:
                             st.toast(f"Kandidat demo {c['name']} — hubungi lewat kontak untuk mengundang ke tim.")
+                        elif curr_user_id is None:
+                            st.error("Silakan Log In terlebih dahulu untuk mengajak rekan ke tim.")
                         else:
                             teams = load_teams(dbs)
-                            existing = next(
-                                (t for t in teams if t["competition_id"] == target_comp["id"]),
-                                None,
+                            existing = find_user_team(teams, target_comp["id"], curr_user_id)
+                            cand_team = find_user_team(
+                                teams, target_comp["id"], c["id"], include_created=False
                             )
                             try:
-                                if existing:
-                                    if c["id"] in existing["member_user_ids"]:
-                                        st.toast(f"{c['name']} sudah berada di {existing['name']}.")
-                                    elif len(existing["members"]) >= existing["max_size"]:
+                                if existing and cand_team and cand_team["id"] == existing["id"]:
+                                    st.toast(f"{c['name']} sudah berada di {existing['name']}.")
+                                elif cand_team:
+                                    st.toast(
+                                        f"{c['name']} sudah tergabung di {cand_team['name']} untuk kompetisi ini."
+                                    )
+                                elif existing:
+                                    if len(existing["members"]) >= existing["max_size"]:
                                         st.toast(f"{existing['name']} sudah penuh.")
                                     else:
                                         join_team(dbs, existing["id"], c["id"])
                                         st.toast(f"{c['name']} berhasil direkrut ke {existing['name']}!")
                                 else:
-                                    leader = prof.get("name") or "Ketua Tim"
+                                    leader_words = (prof.get("name") or "").split()
+                                    leader_first = leader_words[0] if leader_words else "Ketua"
+                                    team_name = unique_team_name(
+                                        f"Tim {leader_first}", teams, target_comp["id"]
+                                    )
                                     needed = [r for r in ROLE_OPTS if r not in {prof.get("role"), c_role}][:2]
-                                    members_init = [uid for uid in (curr_user_id, c["id"]) if uid is not None]
                                     create_team(
                                         dbs,
-                                        name=f"Tim {leader.split()[0]}",
+                                        name=team_name,
                                         competition_id=target_comp["id"],
                                         max_size=int(target_comp.get("team_size") or 3),
                                         roles_needed=needed,
                                         contact=prof.get("contact", ""),
                                         creator_user_id=curr_user_id,
-                                        initial_member_ids=members_init,
+                                        initial_member_ids=[curr_user_id, c["id"]],
                                     )
-                                    st.toast(f"Tim baru dibentuk bersama {c['name']}! Cek di halaman Tim Saya.")
+                                    st.toast(f"{team_name} dibentuk bersama {c['name']}! Cek di halaman Tim Saya.")
                             except Exception as exc:
                                 st.error(f"Gagal menambahkan ke tim: {exc}")
                 with act2:

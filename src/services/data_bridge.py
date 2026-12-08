@@ -225,6 +225,7 @@ def load_teams(dbs: dict) -> list[dict]:
         )
         member_rows = dbs["team_members"].members(tid)
         member_names = [m["display_name"] or m["username"] for m in member_rows]
+        member_photos = [m.get("photo") or "" for m in member_rows]
         member_user_ids = [m["user_id"] for m in member_rows]
         roles_needed = [r["role_name"] for r in dbs["team_roles"].list_for_team(tid, only_open=True)]
         teams.append({
@@ -234,12 +235,49 @@ def load_teams(dbs: dict) -> list[dict]:
             "competition": comp_title,
             "max_size": int(max_size),
             "members": member_names,
+            "member_photos": member_photos,
             "member_user_ids": member_user_ids,
             "created_by": t.get("created_by"),
             "roles_needed": roles_needed,
             "contact": t.get("contact") or "",
         })
     return teams
+
+
+def find_user_team(
+    teams: list[dict],
+    competition_id: int,
+    user_id: int | None,
+    *,
+    include_created: bool = True,
+) -> dict | None:
+    """Return the team in `competition_id` that `user_id` belongs to (or created)."""
+    if user_id is None:
+        return None
+    for team in teams:
+        if team["competition_id"] != competition_id:
+            continue
+        if user_id in team["member_user_ids"]:
+            return team
+        if include_created and team.get("created_by") == user_id:
+            return team
+    return None
+
+
+def unique_team_name(base_name: str, teams: list[dict], competition_id: int) -> str:
+    """Return `base_name` or `<base_name> <n>` so it does not collide in `competition_id`."""
+    clean = (base_name or "Tim Baru").strip() or "Tim Baru"
+    taken = {
+        t["name"].strip().lower()
+        for t in teams
+        if t["competition_id"] == competition_id and t.get("name")
+    }
+    if clean.lower() not in taken:
+        return clean
+    suffix = 2
+    while f"{clean} {suffix}".lower() in taken:
+        suffix += 1
+    return f"{clean} {suffix}"
 
 
 def create_team(
@@ -252,33 +290,73 @@ def create_team(
     creator_user_id: int | None = None,
     initial_member_ids: list[int] | None = None,
 ) -> int:
-    """Create a team, its open roles, and add initial members atomically."""
+    """Create a team, its open roles, and add initial members without leaving orphan rows on failure."""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Nama tim wajib diisi.")
+
+    member_ids = list(dict.fromkeys(uid for uid in (initial_member_ids or []) if uid is not None))
+    existing_teams = load_teams(dbs)
+
+    if any(
+        t["competition_id"] == competition_id and t["name"].strip().lower() == clean_name.lower()
+        for t in existing_teams
+    ):
+        raise ValueError(f"Nama tim '{clean_name}' sudah digunakan pada kompetisi ini.")
+
+    for uid in member_ids:
+        taken_team = find_user_team(existing_teams, competition_id, uid, include_created=False)
+        if taken_team is not None:
+            raise ValueError(
+                f"Peserta sudah tergabung di tim '{taken_team['name']}' pada kompetisi ini."
+            )
+
     tid = dbs["teams"].create(
         competition_id=competition_id,
-        name=name,
+        name=clean_name,
         created_by=creator_user_id,
         contact=contact,
         max_size_override=max(2, int(max_size)),
     )
-    for role in roles_needed or []:
-        dbs["team_roles"].add_role(tid, role)
-    for uid in initial_member_ids or []:
-        if uid is not None:
+    try:
+        for role in dict.fromkeys(r for r in (roles_needed or []) if r and r.strip()):
+            dbs["team_roles"].add_role(tid, role)
+        for uid in member_ids:
             dbs["team_members"].add_user(tid, uid)
+    except Exception:
+        dbs["teams"].delete(tid)
+        raise
     return tid
 
 
 def join_team(dbs: dict, team_id: int, user_id: int, role: str = "member") -> None:
-    """Add a user to an existing team."""
+    """Add a user to an existing team after checking they have no other team in that competition."""
+    team = dbs["teams"].get(team_id)
+    if not team:
+        raise ValueError("Tim tidak ditemukan.")
+    existing_teams = load_teams(dbs)
+    taken_team = find_user_team(
+        existing_teams, team["competition_id"], user_id, include_created=False
+    )
+    if taken_team is not None:
+        if taken_team["id"] == team_id:
+            raise ValueError(f"Sudah bergabung di tim '{taken_team['name']}'.")
+        raise ValueError(
+            f"Sudah tergabung di tim '{taken_team['name']}' pada kompetisi ini."
+        )
     dbs["team_members"].add_user(team_id, user_id, role=role)
 
 
 def leave_team(dbs: dict, team_id: int, user_id: int) -> bool:
-    """Remove a user from a team if they are currently a member."""
+    """Remove a user from `team_id` and delete the team if no members remain."""
     team = dbs["teams"].get(team_id)
     if not team:
         return False
-    part = dbs["participants"].find_one(user_id=user_id, competition_id=team["competition_id"])
-    if not part:
+    current_members = dbs["team_members"].members(team_id)
+    member = next((m for m in current_members if m["user_id"] == user_id), None)
+    if member is None:
         return False
-    return dbs["team_members"].remove_member(part["id"])
+    removed = dbs["team_members"].remove_member(member["participant_id"])
+    if removed and not dbs["team_members"].members(team_id):
+        dbs["teams"].delete(team_id)
+    return removed

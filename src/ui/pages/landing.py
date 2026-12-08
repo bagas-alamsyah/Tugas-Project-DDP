@@ -1,5 +1,6 @@
-﻿"""Scrollable showcase landing page."""
+"""Scrollable showcase landing page."""
 import streamlit as st
+from ui.constants import BG_PHOTOS
 from ui.styles import html, set_view
 
 

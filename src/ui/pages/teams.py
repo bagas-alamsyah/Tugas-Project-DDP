@@ -3,6 +3,7 @@ from html import escape as esc
 import streamlit as st
 from services.data_bridge import (
     create_team,
+    find_user_team,
     join_team,
     leave_team,
     load_competitions,
@@ -48,21 +49,30 @@ def render_teams(dbs: dict, prof: dict) -> None:
                 st.error("Pilih kompetisi yang valid.")
             else:
                 comp_obj = comp_by_title[t_comp]
-                try:
-                    create_team(
-                        dbs,
-                        name=t_name.strip(),
-                        competition_id=comp_obj["id"],
-                        max_size=int(t_max),
-                        roles_needed=t_roles,
-                        contact=t_contact.strip(),
-                        creator_user_id=curr_user_id,
-                        initial_member_ids=[curr_user_id] if curr_user_id is not None else [],
+                existing_in_comp = find_user_team(
+                    teams, comp_obj["id"], curr_user_id, include_created=False
+                )
+                if existing_in_comp is not None:
+                    st.error(
+                        f"Kamu sudah tergabung di tim '{existing_in_comp['name']}' pada kompetisi ini. "
+                        f"Keluar dari tim tersebut terlebih dahulu jika ingin membentuk tim baru."
                     )
-                    st.toast("Tim berhasil dibentuk dan disimpan ke database.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Gagal membentuk tim: {exc}")
+                else:
+                    try:
+                        create_team(
+                            dbs,
+                            name=t_name.strip(),
+                            competition_id=comp_obj["id"],
+                            max_size=int(t_max),
+                            roles_needed=t_roles,
+                            contact=t_contact.strip(),
+                            creator_user_id=curr_user_id,
+                            initial_member_ids=[curr_user_id] if curr_user_id is not None else [],
+                        )
+                        st.toast("Tim berhasil dibentuk dan disimpan ke database.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Gagal membentuk tim: {exc}")
 
     st.write("")
     if not teams:
@@ -85,7 +95,6 @@ def render_teams(dbs: dict, prof: dict) -> None:
     for row_start in range(0, len(teams), 2):
         cols = st.columns(2, gap="medium")
         for col_idx, tm in enumerate(teams[row_start:row_start + 2]):
-            idx = row_start + col_idx
             cur_members = tm["members"]
             is_full = len(cur_members) >= tm["max_size"]
             user_label = prof["name"] or "Anda"
@@ -101,9 +110,11 @@ def render_teams(dbs: dict, prof: dict) -> None:
                 if tm["roles_needed"]
                 else '<span class="rect-tag subtle">Terbuka untuk semua peran</span>'
             )
+            cur_photos = tm.get("member_photos") or []
             avatars_row = "".join(
-                f'<span style="display:inline-flex;margin-right:6px;">{avatar(m, size=32)}</span>'
-                for m in cur_members[:4]
+                f'<span style="display:inline-flex;margin-right:6px;">'
+                f'{avatar(m, size=32, photo_url=cur_photos[i] if i < len(cur_photos) else "")}</span>'
+                for i, m in enumerate(cur_members[:4])
             )
 
             with cols[col_idx]:
@@ -137,35 +148,57 @@ def render_teams(dbs: dict, prof: dict) -> None:
                         </div>
                     </div>
                 """)
-                b_col1, b_col2 = st.columns(2, gap="small")
-                with b_col1:
-                    if not already_in and not is_full:
-                        if st.button(f"Gabung ke {tm['name']}", key=f"join_tm_{idx}", width="stretch", type="primary"):
-                            if curr_user_id is None:
-                                st.error("Silakan Log In terlebih dahulu.")
-                            else:
-                                try:
-                                    join_team(dbs, tm["id"], curr_user_id)
-                                    st.toast(f"Berhasil bergabung ke {tm['name']}.")
-                                    st.rerun()
-                                except Exception as exc:
-                                    st.error(f"Gagal bergabung: {exc}")
-                    elif already_in and not is_full:
-                        if st.button("+ Cari Anggota Lagi →", key=f"find_more_{idx}", width="stretch", type="primary"):
+                tid = tm["id"]
+                other_team = find_user_team(
+                    teams, tm["competition_id"], curr_user_id, include_created=False
+                )
+                if already_in and not is_full:
+                    if tm.get("contact"):
+                        b_col1, b_col2, b_col3 = st.columns([1.15, 0.9, 0.95], gap="small")
+                    else:
+                        b_col1, b_col2 = st.columns(2, gap="small")
+                        b_col3 = None
+
+                    with b_col1:
+                        if st.button("+ Cari Anggota →", key=f"find_more_{tid}", width="stretch", type="primary"):
                             if tm["competition"] in comp_by_title:
                                 st.session_state.selected_comp = tm["competition"]
                             st.session_state.active_page = "Rekomendasi"
                             st.rerun()
-                    elif already_in:
-                        if st.button("Keluar dari Tim", key=f"leave_tm_{idx}", width="stretch", type="secondary"):
-                            if curr_user_id is not None and leave_team(dbs, tm["id"], curr_user_id):
+                    with b_col2:
+                        if st.button("Keluar dari Tim", key=f"leave_tm_{tid}", width="stretch", type="secondary"):
+                            if curr_user_id is not None and leave_team(dbs, tid, curr_user_id):
                                 st.toast(f"Kamu keluar dari {tm['name']}.")
                                 st.rerun()
-                    else:
-                        st.button("Tim Sudah Penuh", key=f"join_tm_{idx}", width="stretch", disabled=True)
-                with b_col2:
-                    if tm.get("contact"):
-                        html(f'<a class="action-link secondary" style="width:100%" href="{esc(safe_url(tm["contact"]))}" target="_blank">Hubungi Tim ↗</a>')
-                    else:
-                        st.button("Kontak Belum Diisi", key=f"no_contact_tm_{idx}", width="stretch", disabled=True)
+                    if b_col3 is not None:
+                        with b_col3:
+                            html(f'<a class="action-link secondary" style="width:100%" href="{esc(safe_url(tm["contact"]))}" target="_blank">Hubungi Tim ↗</a>')
+                else:
+                    b_col1, b_col2 = st.columns(2, gap="small")
+                    with b_col1:
+                        if already_in:
+                            if st.button("Keluar dari Tim", key=f"leave_tm_{tid}", width="stretch", type="secondary"):
+                                if curr_user_id is not None and leave_team(dbs, tid, curr_user_id):
+                                    st.toast(f"Kamu keluar dari {tm['name']}.")
+                                    st.rerun()
+                        elif is_full:
+                            st.button("Tim Sudah Penuh", key=f"full_tm_{tid}", width="stretch", disabled=True)
+                        elif other_team is not None:
+                            st.button(f"Sudah di {other_team['name']}", key=f"taken_tm_{tid}", width="stretch", disabled=True)
+                        else:
+                            if st.button(f"Gabung ke {tm['name']}", key=f"join_tm_{tid}", width="stretch", type="primary"):
+                                if curr_user_id is None:
+                                    st.error("Silakan Log In terlebih dahulu.")
+                                else:
+                                    try:
+                                        join_team(dbs, tid, curr_user_id)
+                                        st.toast(f"Berhasil bergabung ke {tm['name']}.")
+                                        st.rerun()
+                                    except Exception as exc:
+                                        st.error(f"Gagal bergabung: {exc}")
+                    with b_col2:
+                        if tm.get("contact"):
+                            html(f'<a class="action-link secondary" style="width:100%" href="{esc(safe_url(tm["contact"]))}" target="_blank">Hubungi Tim ↗</a>')
+                        else:
+                            st.button("Kontak Belum Diisi", key=f"no_contact_tm_{tid}", width="stretch", disabled=True)
         st.write("")
