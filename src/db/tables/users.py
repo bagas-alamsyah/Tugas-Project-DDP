@@ -112,7 +112,14 @@ class UserDB(Database):
 
     def get_by_username(self, username: str):
         clean = (username or "").strip()
-        return self.find_one(username=clean) if clean else None
+        if not clean:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE LOWER(username) = LOWER(?) ORDER BY id LIMIT 1",
+                (clean,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def verify_password(self, email: str, plain_password: str) -> dict | None:
         """Return user dict if email exists and password matches, else None."""
@@ -122,7 +129,7 @@ class UserDB(Database):
         if len(pw_bytes) > 72:
             return None
         user = self.get_by_email(email)
-        if not user:
+        if not user or not user.get("is_active", 1):
             return None
         stored_hash = user.get("password_hash") or ""
         if not stored_hash:

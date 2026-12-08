@@ -43,6 +43,7 @@ class TestUserDB:
 
         assert users.get_by_email("ALICE.SMITH@ui.ac.id")["id"] == uid
         assert users.get_by_username("alice.smith")["id"] == uid
+        assert users.get_by_username("ALICE.SMITH")["id"] == uid
 
         assert users.verify_password("alice.smith@ui.ac.id", "secret123")["id"] == uid
         assert users.verify_password("alice.smith@ui.ac.id", "wrong") is None
@@ -59,6 +60,7 @@ class TestUserDB:
 
         users.deactivate(uid)
         assert users.get(uid)["is_active"] == 0
+        assert users.verify_password("alice.smith@ui.ac.id", "secret123") is None
 
     def test_register_deduplicates_auto_username_across_domains(self, dbs):
         users = dbs["users"]

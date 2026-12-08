@@ -31,6 +31,8 @@ def render_login(dbs: dict) -> None:
                     user = user_db.get_by_email(ident) if "@" in ident else user_db.get_by_username(ident)
                     if not user:
                         st.error("Akun belum terdaftar. Silakan buat akun terlebih dahulu di halaman Sign Up.")
+                    elif not user.get("is_active", 1):
+                        st.error("Akun ini telah dinonaktifkan.")
                     else:
                         verified = user_db.verify_password(user["email"], pass_in)
                         if not verified:
