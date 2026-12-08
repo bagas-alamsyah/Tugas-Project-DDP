@@ -8,6 +8,7 @@ from db.errors import (
     ColumnExistError,
     DB_CONSTRAINT_ERRORS,
     is_db_constraint_error,
+    is_transient_db_error,
 )
 from db.init import init_all, reset_all
 from db.tables.competitions import (
@@ -37,6 +38,7 @@ __all__ = [
     "UserDB",
     "init_all",
     "is_db_constraint_error",
+    "is_transient_db_error",
     "reset_all",
     "resolve_db_connection",
 ]

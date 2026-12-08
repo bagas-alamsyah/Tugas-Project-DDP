@@ -114,3 +114,42 @@ class TestDatabaseBase:
 
         with pytest.raises(ValueError):
             users.new_column("bad-col-name", "TEXT")
+
+    def test_remote_hrana_rollback_and_transient_retry_resilience(self, dbs, monkeypatch):
+        users = dbs["users"]
+        real_open = users._open_raw
+
+        class _NoActiveTxWrapper:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def rollback(self):
+                raise ValueError(
+                    'Hrana: stream error: Error { message: "SQLite error: cannot rollback - no transaction is active" }'
+                )
+
+        monkeypatch.setattr(users, "_open_raw", lambda: _NoActiveTxWrapper(real_open()))
+
+        # Original exception ('Team is full') must never be masked by Hrana rollback errors
+        with pytest.raises(ValueError, match="Team is full"):
+            with users._connect():
+                raise ValueError("Team is full")
+
+        # Transient Hrana SQLITE_BUSY / stream-not-found errors retry automatically
+        calls = {"n": 0}
+
+        def _flaky_op():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError(
+                    'Hrana: stream error: Error { message: "SQLite error: interactive transaction was rolled back; retry the transaction", code: "SQLITE_BUSY" }'
+                )
+            if calls["n"] == 2:
+                raise ValueError('Hrana: api error: status=404 Not Found, body={"error":"stream not found"}')
+            return "recovered"
+
+        assert users._run_with_retry(_flaky_op) == "recovered"
+        assert calls["n"] == 3
