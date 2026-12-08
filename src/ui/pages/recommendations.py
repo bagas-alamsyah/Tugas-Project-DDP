@@ -15,14 +15,28 @@ from ui.constants import DEMO_COLLABORATOR_POOL, ROLE_OPTS, VIBE_USER_OPTS
 from ui.styles import avatar, html, safe_url, skill_level_badges, vibe_badge
 
 
+def resolve_recommendation_candidates(
+    dbs: dict, curr_user_id: int | None, current_name: str = ""
+) -> tuple[list[dict], bool]:
+    """Return real DB candidates when at least one exists; otherwise fall back to demo pool."""
+    db_candidates = load_all_candidates(dbs, exclude_user_id=curr_user_id)
+    if db_candidates:
+        return db_candidates, False
+    demo = [c for c in DEMO_COLLABORATOR_POOL if c["name"] != current_name]
+    return demo, True
+
+
 def render_recommendations(dbs: dict, prof: dict) -> None:
     """Render ranked teammate recommendations using 50-30-20 matching."""
     curr_user_id = st.session_state.get("current_user_id")
-    db_candidates = load_all_candidates(dbs, exclude_user_id=curr_user_id)
-    seen_names = {prof.get("name"), *[c.get("name") for c in db_candidates]}
-    candidates = db_candidates + [
-        c for c in DEMO_COLLABORATOR_POOL if c["name"] not in seen_names
-    ]
+    candidates, using_demo = resolve_recommendation_candidates(
+        dbs, curr_user_id, prof.get("name", "")
+    )
+    pool_label = (
+        f"{len(candidates)} KANDIDAT CONTOH (BELUM ADA REKAN LAIN)"
+        if using_demo
+        else f"{len(candidates)} KANDIDAT TERDAFTAR"
+    )
 
     comps = load_competitions(dbs)
     comp_titles = ["Semua Kompetisi", *[c["title"] for c in comps]]
@@ -31,7 +45,7 @@ def render_recommendations(dbs: dict, prof: dict) -> None:
 
     html(f"""
         <div class="sec-head" style="margin-bottom:22px;">
-            <div class="sec-eyebrow">ALGORITMA PENCOCOKAN TIM &nbsp;·&nbsp; {len(candidates)} KANDIDAT TERSEDIA</div>
+            <div class="sec-eyebrow">ALGORITMA PENCOCOKAN TIM &nbsp;·&nbsp; {pool_label}</div>
             <div class="sec-title" style="font-size:clamp(34px, 4.6vw, 56px);">Rekomendasi Rekan Kolaborasi.</div>
             <div class="sec-desc">Peringkat kandidat diurutkan otomatis dari skor tertinggi menggunakan rumus 50% Skill Overlap + 30% Role Fit + 20% Time Overlap.</div>
         </div>

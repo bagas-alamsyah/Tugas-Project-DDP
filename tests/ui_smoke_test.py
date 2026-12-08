@@ -20,7 +20,7 @@ from ui.pages.auth import render_login, render_signup
 from ui.pages.competitions import render_competitions
 from ui.pages.landing import render_landing
 from ui.pages.profile import render_profile
-from ui.pages.recommendations import render_recommendations
+from ui.pages.recommendations import render_recommendations, resolve_recommendation_candidates
 from ui.pages.teams import render_teams
 from ui.styles import avatar, inject_styles, process_profile_photo
 
@@ -148,3 +148,26 @@ def test_profile_photo_compression_validation_and_team_propagation(dbs):
     )
     teams = load_teams(dbs)
     assert teams[0]["member_photos"] == [data_uri]
+
+
+def test_demo_candidates_disappear_once_real_candidate_exists(dbs):
+    ensure_app_columns(dbs)
+    u1 = dbs["users"].register("u1@ui.ac.id", "secret123", display_name="User Satu")
+    p1 = load_user_profile(dbs, u1)
+    p1["skills"] = ["Python"]
+    save_user_profile(dbs, u1, p1)
+
+    # Only u1 exists -> fallback demo candidates are shown to u1
+    cands_before, using_demo_before = resolve_recommendation_candidates(dbs, u1, "User Satu")
+    assert using_demo_before is True
+    assert len(cands_before) == 6
+
+    # Once u2 registers and fills at least 1 skill -> demo candidates disappear completely
+    u2 = dbs["users"].register("u2@ui.ac.id", "secret123", display_name="User Dua")
+    p2 = load_user_profile(dbs, u2)
+    p2["skills"] = ["UI/UX"]
+    save_user_profile(dbs, u2, p2)
+
+    cands_after, using_demo_after = resolve_recommendation_candidates(dbs, u1, "User Satu")
+    assert using_demo_after is False
+    assert [c["name"] for c in cands_after] == ["User Dua"]
