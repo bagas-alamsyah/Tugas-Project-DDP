@@ -1,4 +1,118 @@
 import os
+from pathlib import Path
+
+from utils.getter import get_db_config
+
+REMOTE_DB_SCHEMES = ("libsql://", "https://", "http://", "wss://", "ws://")
+_TURSO_SECRET_SECTIONS = ("turso", "db", "database")
+
+
+def _clean_str(value) -> str:
+    """Return a stripped string representation, or empty string for None."""
+    return str(value).strip() if value is not None else ""
+
+
+def _read_secrets(secrets) -> dict:
+    """Materialize a Streamlit-like secrets mapping into a plain dict, or {} if unavailable."""
+    if secrets is None:
+        return {}
+    try:
+        return {k: secrets[k] for k in secrets}
+    except Exception:
+        return {}
+
+
+def _resolve_local_path(raw_path: str, base_dir: Path | str | None) -> str:
+    """Resolve a relative local SQLite path against base_dir when provided."""
+    if not base_dir or raw_path.startswith("file:") or raw_path.startswith(REMOTE_DB_SCHEMES):
+        return raw_path
+    path = Path(raw_path)
+    return str(Path(base_dir) / path) if not path.is_absolute() else raw_path
+
+
+def extract_turso_config(secrets=None, environ=None) -> dict | None:
+    """Extract Turso URL, auth token, and optional replica path from secrets or env."""
+    sec = _read_secrets(secrets)
+    env = os.environ if environ is None else environ
+    env_token = _clean_str(env.get("TURSO_AUTH_TOKEN")) or None
+
+    for section_name in _TURSO_SECRET_SECTIONS:
+        section = sec.get(section_name)
+        if not hasattr(section, "get"):
+            continue
+
+        raw_url = _clean_str(section.get("url") or section.get("database_url"))
+        if not raw_url:
+            raw_sec_path = _clean_str(section.get("path"))
+            if raw_sec_path.startswith(REMOTE_DB_SCHEMES):
+                raw_url = raw_sec_path
+
+        if raw_url and not raw_url.startswith("file:"):
+            turso_cfg = {"url": raw_url}
+            token = _clean_str(section.get("auth_token")) or env_token
+            if token:
+                turso_cfg["auth_token"] = token
+            if section_name in ("db", "database"):
+                replica_path = _clean_str(section.get("path"))
+                if replica_path and not replica_path.startswith(REMOTE_DB_SCHEMES):
+                    turso_cfg["path"] = replica_path
+            return turso_cfg
+
+    url = _clean_str(sec.get("TURSO_DATABASE_URL") or env.get("TURSO_DATABASE_URL"))
+    if url and not url.startswith("file:"):
+        turso_cfg = {"url": url}
+        token = _clean_str(sec.get("TURSO_AUTH_TOKEN")) or env_token
+        if token:
+            turso_cfg["auth_token"] = token
+        return turso_cfg
+
+    return None
+
+
+def resolve_app_db_config(
+    cfg: dict | None = None,
+    secrets=None,
+    environ=None,
+    base_dir: Path | str | None = None,
+) -> dict:
+    """Default to local DB config from settings.toml, switching to Turso if configured."""
+    turso_cfg = extract_turso_config(secrets=secrets, environ=environ)
+    if turso_cfg:
+        # Drop settings.toml's default local path unless secrets explicitly set a replica path.
+        resolved = {"url": turso_cfg["url"]}
+        if turso_cfg.get("auth_token"):
+            resolved["auth_token"] = turso_cfg["auth_token"]
+        if turso_cfg.get("path"):
+            resolved["path"] = _resolve_local_path(turso_cfg["path"], base_dir)
+        return {"db": resolved}
+
+    db_section = dict(get_db_config(cfg or {}))
+    sec = _read_secrets(secrets)
+    for section_name in ("db", "database"):
+        secret_db = sec.get(section_name)
+        if hasattr(secret_db, "get"):
+            secret_dict = dict(secret_db)
+            if secret_dict.get("url") and not secret_dict.get("path"):
+                db_section.pop("path", None)
+            db_section.update(secret_dict)
+            break
+
+    url = _clean_str(db_section.get("url"))
+    raw_path = _clean_str(db_section.get("path"))
+    if not url and raw_path.startswith(REMOTE_DB_SCHEMES):
+        url = raw_path
+        raw_path = ""
+        db_section.pop("path", None)
+
+    if url:
+        db_section["url"] = url
+        if raw_path:
+            db_section["path"] = _resolve_local_path(raw_path, base_dir)
+    else:
+        db_section["path"] = _resolve_local_path(raw_path or "app.db", base_dir)
+
+    return {"db": db_section}
+
 
 def resolve_db_connection(db_cfg: dict) -> dict:
     """

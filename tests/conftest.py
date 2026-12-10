@@ -7,7 +7,27 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from db import init_all, reset_all
+from db import extract_turso_config, init_all, reset_all
+
+
+def _resolve_turso_db_config() -> dict:
+    """Resolve Turso connection config from Streamlit secrets or environment variables."""
+    import streamlit as st
+
+    turso_cfg = extract_turso_config(st.secrets)
+    if turso_cfg:
+        return {
+            "database": {
+                "url": turso_cfg["url"],
+                "auth_token": turso_cfg.get("auth_token"),
+            }
+        }
+
+    raise KeyError(
+        "Turso configuration not found. Set [turso] (database_url/auth_token), "
+        "[db]/[database] (url/auth_token), or TURSO_DATABASE_URL/TURSO_AUTH_TOKEN "
+        "in .streamlit/secrets.toml or environment variables."
+    )
 
 
 def pytest_addoption(parser):
@@ -16,7 +36,7 @@ def pytest_addoption(parser):
         "--turso",
         action="store_true",
         default=False,
-        help="Run database tests against Turso from st.secrets['turso'] instead of local temp SQLite.",
+        help="Run database tests against Turso from st.secrets or env instead of local temp SQLite.",
     )
 
 
@@ -29,14 +49,7 @@ def pytest_configure(config):
 def db_cfg(request, tmp_path):
     """Return an isolated local SQLite config by default, or Turso config when --turso is passed."""
     if request.config.getoption("--turso"):
-        import streamlit as st
-
-        return {
-            "database": {
-                "url": st.secrets["turso"]["database_url"],
-                "auth_token": st.secrets["turso"]["auth_token"],
-            }
-        }
+        return _resolve_turso_db_config()
     return {"database": {"path": str(tmp_path / "test.db")}}
 
 

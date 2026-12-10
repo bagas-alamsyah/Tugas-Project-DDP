@@ -9,7 +9,7 @@ SRC_DIR = BASE_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from db import init_all
+from db import init_all, resolve_app_db_config
 from services.data_bridge import ensure_app_columns, seed_competitions_if_empty
 from ui.constants import BG_PHOTOS, DEFAULT_USER_PROFILE, PAGES
 from ui.styles import avatar, html, inject_styles, set_view
@@ -30,36 +30,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-_REMOTE_DB_SCHEMES = ("libsql://", "https://", "http://", "wss://", "ws://")
-
-
 @st.cache_resource(show_spinner=False)
 def get_dbs() -> dict:
-    """Initialize and cache DB table handlers using st.secrets with settings.toml fallback."""
-    db_section = dict(cfg.get("db") or cfg.get("database") or {})
-
-    try:
-        secret_db = st.secrets.get("db") or st.secrets.get("database")
-        if secret_db:
-            db_section.update(dict(secret_db))
-        elif "TURSO_DATABASE_URL" in st.secrets:
-            db_section["path"] = st.secrets["TURSO_DATABASE_URL"]
-            if "TURSO_AUTH_TOKEN" in st.secrets:
-                db_section["auth_token"] = st.secrets["TURSO_AUTH_TOKEN"]
-    except Exception:
-        pass
-
-    if "path" not in db_section and "url" in db_section:
-        db_section["path"] = db_section["url"]
-
-    raw_path = str(db_section.get("path") or "app.db").strip()
-    if not raw_path.startswith(_REMOTE_DB_SCHEMES):
-        p = Path(raw_path)
-        if not p.is_absolute():
-            raw_path = str(BASE_DIR / p)
-    db_section["path"] = raw_path
-
-    return init_all({"db": db_section})
+    """Initialize and cache DB table handlers using local settings with Turso override if configured."""
+    return init_all(resolve_app_db_config(cfg, secrets=st.secrets, base_dir=BASE_DIR))
 
 
 dbs = get_dbs()

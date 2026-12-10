@@ -2,6 +2,8 @@ from db.base import Database
 from db.connection import (
     ConnectionAdapter,
     CursorAdapter,
+    extract_turso_config,
+    resolve_app_db_config,
     resolve_db_connection,
 )
 from db.errors import (
@@ -36,9 +38,11 @@ __all__ = [
     "TeamRoleDB",
     "TimeAvailabilityDB",
     "UserDB",
+    "extract_turso_config",
     "init_all",
     "is_db_constraint_error",
     "is_transient_db_error",
     "reset_all",
+    "resolve_app_db_config",
     "resolve_db_connection",
 ]

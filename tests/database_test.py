@@ -1,7 +1,13 @@
+from pathlib import Path
+
 import pytest
 
 from db import ColumnExistError, reset_all
-from db.connection import resolve_db_connection as _resolve_connection
+from db.connection import (
+    extract_turso_config,
+    resolve_app_db_config,
+    resolve_db_connection as _resolve_connection,
+)
 from utils.getter import get_db_config as _try_get_db_config
 
 
@@ -41,6 +47,89 @@ class TestConfigAndInit:
 
         with pytest.raises(AssertionError):
             _resolve_connection({})
+
+    def test_extract_turso_config_variants(self):
+        assert extract_turso_config({}, {}) is None
+        assert extract_turso_config({"db": {"path": "local.db"}}, {}) is None
+        assert extract_turso_config({"db": {"url": "file:local.db"}}, {}) is None
+
+        from_turso_section = extract_turso_config(
+            {"turso": {"database_url": "libsql://t.turso.io", "auth_token": "tok"}},
+            {},
+        )
+        assert from_turso_section == {"url": "libsql://t.turso.io", "auth_token": "tok"}
+
+        from_top_secrets = extract_turso_config(
+            {"TURSO_DATABASE_URL": "libsql://top.turso.io", "TURSO_AUTH_TOKEN": "top-tok"},
+            {},
+        )
+        assert from_top_secrets == {"url": "libsql://top.turso.io", "auth_token": "top-tok"}
+
+        from_env = extract_turso_config(
+            {},
+            {"TURSO_DATABASE_URL": "libsql://env.turso.io", "TURSO_AUTH_TOKEN": "env-tok"},
+        )
+        assert from_env == {"url": "libsql://env.turso.io", "auth_token": "env-tok"}
+
+    def test_resolve_app_db_config_local_first_then_turso(self):
+        base_dir = Path("/project")
+        local_cfg = {"db": {"path": "app.db"}}
+
+        resolved_local = resolve_app_db_config(
+            local_cfg, secrets={}, environ={}, base_dir=base_dir
+        )
+        assert resolved_local == {"db": {"path": "/project/app.db"}}
+        assert _resolve_connection(resolved_local["db"])["is_local"] is True
+
+        class BrokenSecrets:
+            def __iter__(self):
+                raise FileNotFoundError("no secrets.toml")
+
+        resolved_no_file = resolve_app_db_config(
+            local_cfg, secrets=BrokenSecrets(), environ={}, base_dir=base_dir
+        )
+        assert resolved_no_file == {"db": {"path": "/project/app.db"}}
+
+        resolved_local_override = resolve_app_db_config(
+            local_cfg, secrets={"db": {"path": "custom.db"}}, environ={}, base_dir=base_dir
+        )
+        assert resolved_local_override == {"db": {"path": "/project/custom.db"}}
+
+        resolved_turso_top = resolve_app_db_config(
+            local_cfg,
+            secrets={"TURSO_DATABASE_URL": "libsql://app.turso.io", "TURSO_AUTH_TOKEN": "tok"},
+            environ={},
+            base_dir=base_dir,
+        )
+        assert resolved_turso_top == {
+            "db": {"url": "libsql://app.turso.io", "auth_token": "tok"}
+        }
+        conn_turso = _resolve_connection(resolved_turso_top["db"])
+        assert conn_turso["is_local"] is False
+        assert conn_turso["is_replica"] is False
+        assert conn_turso["target"] == "libsql://app.turso.io"
+        assert conn_turso["auth_token"] == "tok"
+
+        resolved_replica = resolve_app_db_config(
+            local_cfg,
+            secrets={
+                "db": {
+                    "url": "libsql://rep.turso.io",
+                    "path": "rep.db",
+                    "auth_token": "rep-tok",
+                }
+            },
+            environ={},
+            base_dir=base_dir,
+        )
+        assert resolved_replica == {
+            "db": {
+                "url": "libsql://rep.turso.io",
+                "auth_token": "rep-tok",
+                "path": "/project/rep.db",
+            }
+        }
+        assert _resolve_connection(resolved_replica["db"])["is_replica"] is True
 
     def test_init_all_and_reset_all(self, db_cfg):
         dbs = reset_all(db_cfg, allow_reset=True)
