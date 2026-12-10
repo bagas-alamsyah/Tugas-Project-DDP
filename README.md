@@ -104,6 +104,14 @@ Or inside an activated virtual environment:
 python -m pytest
 ```
 
+To run database tests against a live Turso instance configured in `.streamlit/secrets.toml` (`[turso]`):
+
+```bash
+uv run pytest --turso
+```
+
+> **Note:** `pytest --turso` currently does not pass the concurrency tests (`tests/concurrency_test.py`).
+
 ## Contributing
 
 - Never push directly to `main` (except small docs fixes); work on your own branch, e.g. `feat/matching`, `feat/storage`, `feat/ui`
